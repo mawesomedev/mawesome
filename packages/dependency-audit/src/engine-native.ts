@@ -1,8 +1,10 @@
+import { join, resolve } from 'node:path';
 import type { ImportDeclaration, ImportTypeNode, Node } from 'typescript/ast';
 import type { FileSystemCallbacks } from 'typescript/fs';
 import type { AstGuards, TypeScriptEngine } from './engine.ts';
 import { nodeFileSystem } from './fs-node.ts';
 import type { FileSystem } from './fs.ts';
+import { isWithin } from './fsutil.ts';
 import type { TypeResolutionMode } from './types.ts';
 
 const DECLARATION_EXTENSIONS = new Set(['.d.ts', '.d.mts', '.d.cts']);
@@ -15,6 +17,7 @@ export async function createNativeEngine(
 	fs: FileSystem,
 	workDir: string,
 ): Promise<TypeScriptEngine> {
+	const root = resolve(workDir);
 	const [
 		{ version },
 		{ API, ModuleKind, ModuleResolutionKind, ScriptKind, ScriptTarget },
@@ -52,7 +55,7 @@ export async function createNativeEngine(
 	// The compiler reads the real filesystem itself, which avoids a round trip per lookup.
 	const api = new API({
 		// Default `@types` roots are looked up from here, so it must never be the author's directory.
-		cwd: workDir,
+		cwd: root,
 		...(fs === nodeFileSystem ? {} : { fs: callbacks, useCaseSensitiveFileNames: true }),
 	});
 
@@ -113,16 +116,27 @@ export async function createNativeEngine(
 				...(conditions.length > 0 ? { customConditions: [...conditions] } : {}),
 			});
 			// Never read; its path only anchors directive resolution at `workDir`.
-			const containingFile = `${workDir}/__dependency_audit_probe__.d.mts`;
+			const containingFile = join(root, '__dependency_audit_probe__.d.mts');
+			const roots = [root, fs.realpath(root)];
+			/*
+			 * Resolution also walks up past `workDir`, where it can hit an author's ambient `node_modules`.
+			 * `originalPath` is the path before symlinks, so a linked local dependency still counts.
+			 */
+			const isMaterialized = (found: {
+				resolvedFileName: string;
+				originalPath?: string | undefined;
+			}) => roots.some((dir) => isWithin(dir, found.originalPath || found.resolvedFileName));
 			return {
 				resolvesToDeclaration(specifier, resolutionMode) {
 					const { resolvedModule } = resolver.resolveModuleName(
 						specifier,
-						workDir,
+						root,
 						toModuleKind(resolutionMode),
 					);
 					return (
-						resolvedModule !== undefined && DECLARATION_EXTENSIONS.has(resolvedModule.extension)
+						resolvedModule !== undefined &&
+						DECLARATION_EXTENSIONS.has(resolvedModule.extension) &&
+						isMaterialized(resolvedModule)
 					);
 				},
 				resolvesTypeReference(name, resolutionMode) {
@@ -131,7 +145,10 @@ export async function createNativeEngine(
 						containingFile,
 						toModuleKind(resolutionMode),
 					);
-					return resolvedTypeReferenceDirective !== undefined;
+					return (
+						resolvedTypeReferenceDirective !== undefined &&
+						isMaterialized(resolvedTypeReferenceDirective)
+					);
 				},
 			};
 		},
