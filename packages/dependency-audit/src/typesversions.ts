@@ -56,10 +56,18 @@ export function activeTypesVersions(
 	return undefined;
 }
 
-type Version = readonly [major: number, minor: number, patch: number];
+interface Version {
+	readonly numbers: readonly [major: number, minor: number, patch: number];
+	/** Dot-separated prerelease identifiers; empty for a release. */
+	readonly prerelease: readonly string[];
+}
 
+/** Sorts before every other version with the same numbers. */
+const LOWEST_PRERELEASE = ['0'];
+
+// Only a full `major.minor.patch` may carry a `-prerelease` and `+build` suffix.
 const COMPARATOR_RE =
-	/^(>=|<=|[><=~^])?(0|[1-9]\d*|[xX*])(?:\.(0|[1-9]\d*|[xX*]))?(?:\.(0|[1-9]\d*|[xX*]))?$/;
+	/^(>=|<=|[><=~^])?(0|[1-9]\d*|[x*])(?:\.(0|[1-9]\d*|[x*])(?:\.(0|[1-9]\d*|[x*])(?:-([a-z0-9.-]+))?(?:\+[a-z0-9.-]+)?)?)?$/i;
 
 /** `true` if a TypeScript `version` satisfies a range used by `typesVersions` keys and `types@…` conditions. */
 export function satisfiesTypesVersion(version: string, range: string): boolean {
@@ -96,39 +104,52 @@ function satisfiesComparator(version: Version, comparator: string): boolean {
 	}
 	const operator = match[1] ?? '=';
 	// The numbers before the first missing or wildcard component: `7.x` and `7` both give `[7]`.
-	const parts = match.slice(2);
-	const wildcard = parts.findIndex((part) => part === undefined || /[xX*]/.test(part));
+	const parts = match.slice(2, 5);
+	const wildcard = parts.findIndex((part) => part === undefined || /[x*]/i.test(part));
 	const given = (wildcard === -1 ? parts : parts.slice(0, wildcard)).map(Number);
 	if (given.length === 0) {
 		return operator !== '<' && operator !== '>';
 	}
-	const floor: Version = [given[0] ?? 0, given[1] ?? 0, given[2] ?? 0];
-	const atLeastFloor = compareVersions(version, floor) >= 0;
-	// A partial version covers every version it prefixes, so `<=7.1` includes 7.1.2 and `>7.1` does not.
-	const isBelowNext = (index: number): boolean => compareVersions(version, bump(floor, index)) < 0;
+	const numbers: Version['numbers'] = [given[0] ?? 0, given[1] ?? 0, given[2] ?? 0];
+	const floor: Version = { numbers, prerelease: match[5]?.split('.') ?? [] };
 	const last = given.length - 1;
+
+	if (operator === '~' || operator === '^') {
+		const firstNonZero = given.findIndex((part) => part > 0);
+		const fixed = operator === '~' ? Math.min(last, 1) : firstNonZero === -1 ? last : firstNonZero;
+		return (
+			compareVersions(version, floor) >= 0 &&
+			compareVersions(version, { numbers: bump(numbers, fixed), prerelease: [] }) < 0
+		);
+	}
+
+	// A partial version covers every version it prefixes, so `<=7.1` includes 7.1.2 and `>7.1` does not.
+	const isPartial = wildcard !== -1;
+	const isBelow = isPartial
+		? compareVersions(version, { numbers, prerelease: LOWEST_PRERELEASE }) < 0
+		: compareVersions(version, floor) < 0;
+	const isAbove = isPartial
+		? compareVersions(version, {
+				numbers: bump(numbers, last),
+				prerelease: LOWEST_PRERELEASE,
+			}) >= 0
+		: compareVersions(version, floor) > 0;
 	switch (operator) {
 		case '>=':
-			return atLeastFloor;
+			return !isBelow;
 		case '<':
-			return !atLeastFloor;
+			return isBelow;
 		case '<=':
-			return isBelowNext(last);
+			return !isAbove;
 		case '>':
-			return !isBelowNext(last);
-		case '~':
-			return atLeastFloor && isBelowNext(Math.min(last, 1));
-		case '^': {
-			const firstNonZero = given.findIndex((part) => part > 0);
-			return atLeastFloor && isBelowNext(firstNonZero === -1 ? last : firstNonZero);
-		}
+			return isAbove;
 		default:
-			return atLeastFloor && isBelowNext(last);
+			return !isBelow && !isAbove;
 	}
 }
 
 /** The next version after incrementing the component at `index`, e.g. `7.1.2` at 1 gives `7.2.0`. */
-function bump([major, minor, patch]: Version, index: number): Version {
+function bump([major, minor, patch]: Version['numbers'], index: number): Version['numbers'] {
 	if (index === 0) {
 		return [major + 1, 0, 0];
 	}
@@ -136,13 +157,54 @@ function bump([major, minor, patch]: Version, index: number): Version {
 }
 
 function parseVersion(version: string): Version | undefined {
-	const match = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/.exec(version.trim());
+	const match = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([a-z0-9.-]+))?/i.exec(version.trim());
 	if (match === null) {
 		return undefined;
 	}
-	return [Number(match[1]), Number(match[2] ?? 0), Number(match[3] ?? 0)];
+	return {
+		numbers: [Number(match[1]), Number(match[2] ?? 0), Number(match[3] ?? 0)],
+		prerelease: match[4]?.split('.') ?? [],
+	};
 }
 
+/** Orders two versions by semver precedence. */
 function compareVersions(a: Version, b: Version): number {
-	return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+	return (
+		a.numbers[0] - b.numbers[0] ||
+		a.numbers[1] - b.numbers[1] ||
+		a.numbers[2] - b.numbers[2] ||
+		comparePrerelease(a.prerelease, b.prerelease)
+	);
+}
+
+function comparePrerelease(a: readonly string[], b: readonly string[]): number {
+	if (a.length === 0 || b.length === 0) {
+		// A release sorts after its own prereleases.
+		return b.length - a.length;
+	}
+	for (const [index, left] of a.entries()) {
+		const right = b[index];
+		if (right === undefined) {
+			return 1;
+		}
+		if (left !== right) {
+			return compareIdentifiers(left, right);
+		}
+	}
+	return a.length - b.length;
+}
+
+function isNumeric(identifier: string): boolean {
+	return /^\d+$/.test(identifier);
+}
+
+/** Numeric identifiers compare as numbers and sort before the others, which compare as text. */
+function compareIdentifiers(a: string, b: string): number {
+	if (isNumeric(a) && isNumeric(b)) {
+		return Number(a) - Number(b);
+	}
+	if (isNumeric(a) || isNumeric(b)) {
+		return isNumeric(a) ? -1 : 1;
+	}
+	return a < b ? -1 : 1;
 }

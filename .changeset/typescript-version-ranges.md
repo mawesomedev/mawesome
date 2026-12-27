@@ -2,4 +2,4 @@
 '@mawesome/dependency-audit': patch
 ---
 
-Scan the declarations behind `types@<range>` export conditions, and match every TypeScript version range form.
+Pick the declaration file that TypeScript picks from `exports`, including `types@<range>` conditions, and match every TypeScript version range form.

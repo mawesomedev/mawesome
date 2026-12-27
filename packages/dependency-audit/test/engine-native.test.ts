@@ -1,6 +1,7 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, relative } from 'node:path';
+import { API, ModuleKind, ModuleResolutionKind } from 'typescript/sync';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { TypeScriptEngine } from '../src/engine.ts';
 import { createNativeEngine } from '../src/engine-native.ts';
@@ -29,6 +30,7 @@ function treeWith(name: string): WritableFileSystem {
 	fs.writeFile(`${root}/index.d.ts`, 'export {};\n');
 	return fs;
 }
+
 let engine: TypeScriptEngine | undefined;
 afterEach(() => {
 	engine?.dispose?.();
@@ -77,6 +79,20 @@ describe.skipIf(process.platform === 'win32')('TypeScript version ranges', () =>
 		'7 || nope',
 		'<5 ||',
 		'nope',
+		'>=7.0.0-0',
+		'<8.0.0-0',
+		'>7.1.2-0',
+		'<7.1.2-0',
+		'7.1.2-0',
+		'<=7.1.2-beta.2',
+		'^7.0.0-0',
+		'~7.1.0-rc.1',
+		'7.0.0-0 - 7.2.0-0',
+		'>=7.0.0+abc',
+		'7.1.2+abc',
+		'>=7.0-0',
+		'>=7.x.0-0',
+		'>=7.0.0-',
 	];
 
 	it('match exactly when TypeScript itself matches them', async () => {
@@ -135,6 +151,65 @@ describe.skipIf(process.platform === 'win32')('TypeScript version ranges', () =>
 		expect(scan({ 'types@>=7': './new.d.ts', types: './old.d.ts' })).toEqual(['new']);
 		expect(scan({ 'types@<7': './new.d.ts', types: './old.d.ts' })).toEqual(['old']);
 		expect(scan({ types: './old.d.ts', 'types@>=7': './new.d.ts' })).toEqual(['old']);
+	});
+});
+
+describe('exports conditions', () => {
+	const index = './index.js';
+	const other = './other.d.ts';
+	const CASES: unknown[] = [
+		{ types: other, default: index },
+		{ default: index, types: other },
+		{ default: index, 'types@>=7': other },
+		{ require: index, types: other },
+		{ import: index, 'types@>=7': other, types: './new.d.ts' },
+		{ 'types@<7': other, default: index },
+		// A target without a declaration file does not stop the search.
+		{ default: './untyped.js', types: other },
+		{ types: './missing.d.ts', default: index },
+		// An explicit `null` does.
+		{ types: null, default: index },
+		{ default: { types: null }, types: other },
+		[{ types: null }, index],
+		{ default: { types: './missing.d.ts' }, types: other },
+		{ node: { default: index, types: other } },
+		[{ types: './missing.d.ts' }, { default: index, types: other }],
+		{ default: './untyped.js' },
+	];
+
+	it('select the declaration file TypeScript itself selects', async () => {
+		const dir = realpathSync(mkdtempSync(join(tmpdir(), 'exports-conditions-')));
+		const api = new API({ cwd: dir });
+		try {
+			engine = await createNativeEngine(nodeFileSystem, dir);
+			const resolver = api.createModuleResolver({
+				moduleResolution: ModuleResolutionKind.NodeNext,
+				module: ModuleKind.NodeNext,
+			});
+			for (const [number, conditions] of CASES.entries()) {
+				const root = join(dir, 'node_modules', `p${number}`);
+				mkdirSync(root, { recursive: true });
+				const manifest = { name: `p${number}`, exports: { '.': conditions } };
+				writeFileSync(join(root, 'package.json'), JSON.stringify(manifest));
+				for (const name of ['index.js', 'untyped.js', 'index.d.ts', 'other.d.ts', 'new.d.ts']) {
+					writeFileSync(join(root, name), 'export {};\n');
+				}
+				const { resolvedModule } = resolver.resolveModuleName(`p${number}`, dir, ModuleKind.ESNext);
+				const file = resolvedModule?.resolvedFileName ?? '';
+				const scan = scanTypeSurface(
+					engine,
+					nodeFileSystem,
+					root,
+					readManifest(nodeFileSystem, root),
+				);
+				expect(scan.files, JSON.stringify(conditions)).toEqual(
+					file.endsWith('.d.ts') ? [basename(file)] : [],
+				);
+			}
+		} finally {
+			api.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
 

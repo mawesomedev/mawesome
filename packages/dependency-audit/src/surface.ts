@@ -47,7 +47,7 @@ export interface SurfaceScan {
 const DTS_RE = /\.d\.[mc]?ts$/;
 
 /**
- * The active conditions for the v1 type surface (NodeNext / ESM, `types` first).
+ * The active conditions for the v1 type surface (NodeNext / ESM), besides `types`.
  * `require`, `browser`, `development`, `production` are intentionally excluded —
  * the entry surface is profile-driven, never the union of all branches.
  */
@@ -202,13 +202,14 @@ function typeEntryPoints(
 	published: (abs: string) => boolean,
 ): string[] {
 	const found = new Set<string>();
+	const declarationAt = (target: string): string[] => {
+		const dts = toDeclarationPath(target);
+		const abs = dts === undefined ? undefined : resolve(root, dts);
+		return abs !== undefined && fs.isFile(abs) && published(abs) ? [abs] : [];
+	};
 	const addTarget = (target: string | undefined): void => {
-		const dts = target === undefined ? undefined : toDeclarationPath(target);
-		if (dts !== undefined) {
-			const abs = resolve(root, dts);
-			if (fs.isFile(abs) && published(abs)) {
-				found.add(abs);
-			}
+		for (const abs of target === undefined ? [] : declarationAt(target)) {
+			found.add(abs);
 		}
 	};
 
@@ -216,10 +217,12 @@ function typeEntryPoints(
 		// `exports` encapsulates the package: only its (profile-selected) targets are the
 		// surface. Legacy `types`/`typings` and `typesVersions` are ignored when `exports`
 		// is present (TS does extension substitution from the JS target instead).
-		for (const target of exportsTypeTargets(manifest.exports, active, tsVersion)) {
-			expandPatternTarget(fs, root, target).forEach(addTarget);
-		}
-		return [...found];
+		return exportsDeclarations(manifest.exports, {
+			isActive: (key) =>
+				isTypesCondition(key) ? matchesTypesCondition(key, tsVersion) : active.has(key),
+			// Pattern targets (`./*`) expand to every file they match.
+			declarationsAt: (target) => expandPatternTarget(fs, root, target).flatMap(declarationAt),
+		});
 	}
 
 	// No `exports`: `typesVersions` (current TS) may redirect where declarations live.
@@ -250,25 +253,17 @@ function typeEntryPoints(
 	return [...found];
 }
 
-/** Selects the type-surface target(s) from an `exports` field for the v1 profile. */
-function exportsTypeTargets(
-	exportsField: unknown,
-	active: ReadonlySet<string>,
-	tsVersion: string,
-): string[] {
-	if (isSubpathMap(exportsField)) {
-		const targets: string[] = [];
-		for (const value of Object.values(exportsField)) {
-			// Pattern subpath keys (`./*`) are included; their target is expanded later.
-			const target = selectConditionTarget(value, active, tsVersion);
-			if (target !== undefined) {
-				targets.push(target);
-			}
-		}
-		return targets;
-	}
-	const target = selectConditionTarget(exportsField, active, tsVersion);
-	return target === undefined ? [] : [target];
+/** How `exports` conditions and targets are evaluated for the v1 profile. */
+interface ExportsLookup {
+	isActive(condition: string): boolean;
+	/** The published declaration files behind a target; empty when there are none. */
+	declarationsAt(target: string): string[];
+}
+
+/** Lists the declaration files an `exports` field exposes. */
+function exportsDeclarations(exportsField: unknown, lookup: ExportsLookup): string[] {
+	const nodes = isSubpathMap(exportsField) ? Object.values(exportsField) : [exportsField];
+	return [...new Set(nodes.flatMap((node) => selectDeclarations(node, lookup) ?? []))];
 }
 
 /** `true` when an `exports` value maps subpaths (`"."`, `"./x"`) rather than conditions. */
@@ -281,41 +276,31 @@ function isSubpathMap(node: unknown): node is Record<string, unknown> {
 	);
 }
 
-/** Resolves a conditional `exports` value to one target, `types` first then ESM order. */
-function selectConditionTarget(
-	node: unknown,
-	active: ReadonlySet<string>,
-	tsVersion: string,
-): string | undefined {
+/**
+ * Resolves a conditional `exports` value the way TypeScript does.
+ * The first active condition in manifest order wins, unless it leads to no declaration file.
+ * Returns `undefined` to keep searching; `null` in the manifest hides the subpath and ends the search.
+ */
+function selectDeclarations(node: unknown, lookup: ExportsLookup): string[] | undefined {
 	if (typeof node === 'string') {
-		return node;
+		const declarations = lookup.declarationsAt(node);
+		return declarations.length > 0 ? declarations : undefined;
 	}
-	if (Array.isArray(node)) {
-		for (const item of node) {
-			const target = selectConditionTarget(item, active, tsVersion);
-			if (target !== undefined) {
-				return target;
-			}
-		}
+	if (node === null) {
+		return [];
+	}
+	if (typeof node !== 'object') {
 		return undefined;
 	}
-	if (node !== null && typeof node === 'object') {
-		const record = node as Record<string, unknown>;
-		for (const [key, value] of Object.entries(record)) {
-			if (isTypesCondition(key) && matchesTypesCondition(key, tsVersion)) {
-				const target = selectConditionTarget(value, active, tsVersion);
-				if (target !== undefined) {
-					return target;
-				}
-			}
-		}
-		for (const [key, value] of Object.entries(record)) {
-			if (!key.startsWith('.') && key !== 'types' && active.has(key)) {
-				const target = selectConditionTarget(value, active, tsVersion);
-				if (target !== undefined) {
-					return target;
-				}
-			}
+	const candidates = Array.isArray(node)
+		? node
+		: Object.entries(node)
+				.filter(([condition]) => lookup.isActive(condition))
+				.map(([, value]) => value);
+	for (const candidate of candidates) {
+		const declarations = selectDeclarations(candidate, lookup);
+		if (declarations !== undefined) {
+			return declarations;
 		}
 	}
 	return undefined;
