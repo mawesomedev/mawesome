@@ -1,7 +1,7 @@
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import type { AstNode, TypeScriptEngine } from './engine.ts';
 import type { FileSystem } from './fs.ts';
-import { expandPatternTarget, isWithin, publishedPredicate } from './fsutil.ts';
+import { expandPatternTarget, isWithin, patternMatches, publishedPredicate } from './fsutil.ts';
 import type { Manifest } from './manifest.ts';
 import type { TypeResolutionMode, UncheckedSpecifier } from './types.ts';
 import { activeTypesVersions, satisfiesTypesVersion } from './typesversions.ts';
@@ -202,13 +202,13 @@ function typeEntryPoints(
 	published: (abs: string) => boolean,
 ): string[] {
 	const found = new Set<string>();
-	const declarationAt = (target: string): string[] => {
-		const dts = toDeclarationPath(target);
-		const abs = dts === undefined ? undefined : resolve(root, dts);
-		return abs !== undefined && fs.isFile(abs) && published(abs) ? [abs] : [];
+	const publishedFile = (path: string | undefined): string | undefined => {
+		const abs = path === undefined ? undefined : resolve(root, path);
+		return abs !== undefined && fs.isFile(abs) && published(abs) ? abs : undefined;
 	};
 	const addTarget = (target: string | undefined): void => {
-		for (const abs of target === undefined ? [] : declarationAt(target)) {
+		const abs = target === undefined ? undefined : publishedFile(toDeclarationPath(target));
+		if (abs !== undefined) {
 			found.add(abs);
 		}
 	};
@@ -220,8 +220,18 @@ function typeEntryPoints(
 		return exportsDeclarations(manifest.exports, {
 			isActive: (key) =>
 				isTypesCondition(key) ? matchesTypesCondition(key, tsVersion) : active.has(key),
-			// Pattern targets (`./*`) expand to every file they match.
-			declarationsAt: (target) => expandPatternTarget(fs, root, target).flatMap(declarationAt),
+			resolveTarget: (target) => {
+				const declaration = publishedFile(toDeclarationPath(target));
+				if (declaration !== undefined) {
+					return declaration;
+				}
+				const hasSource = toSourcePaths(target).some((path) => publishedFile(path) !== undefined);
+				return hasSource ? null : undefined;
+			},
+			matchesOf: (pattern) =>
+				[pattern, toDeclarationPath(pattern)].flatMap((path) =>
+					path === undefined ? [] : patternMatches(fs, root, path),
+				),
 		});
 	}
 
@@ -253,17 +263,81 @@ function typeEntryPoints(
 	return [...found];
 }
 
+/** A declaration file, `null` when the search ends without one, or `undefined` to keep searching. */
+type Selection = string | null | undefined;
+
 /** How `exports` conditions and targets are evaluated for the v1 profile. */
 interface ExportsLookup {
 	isActive(condition: string): boolean;
-	/** The published declaration files behind a target; empty when there are none. */
-	declarationsAt(target: string): string[];
+	/** Finds the declaration file behind a target; `null` when TypeScript source is there instead. */
+	resolveTarget(target: string): Selection;
+	/** Lists what `*` stands for in each package file that a pattern target can lead to. */
+	matchesOf(pattern: string): string[];
 }
 
 /** Lists the declaration files an `exports` field exposes. */
 function exportsDeclarations(exportsField: unknown, lookup: ExportsLookup): string[] {
-	const nodes = isSubpathMap(exportsField) ? Object.values(exportsField) : [exportsField];
-	return [...new Set(nodes.flatMap((node) => selectDeclarations(node, lookup) ?? []))];
+	const found = new Set<string>();
+	const add = (node: unknown, match?: string): void => {
+		const selected = selectDeclaration(node, lookup, match);
+		if (typeof selected === 'string') {
+			found.add(selected);
+		}
+	};
+	if (!isSubpathMap(exportsField)) {
+		add(exportsField);
+		return [...found];
+	}
+	const ownerOf = subpathOwner(Object.keys(exportsField));
+	for (const [key, node] of Object.entries(exportsField)) {
+		if (!key.includes('*')) {
+			add(node);
+			continue;
+		}
+		// Each concrete subpath selects its own condition, since a target may exist for only some of them.
+		const matches = new Set(activeTargets(node, lookup).flatMap((path) => lookup.matchesOf(path)));
+		for (const match of matches) {
+			if (ownerOf(key.replace('*', () => match)) === key) {
+				add(node, match);
+			}
+		}
+	}
+	return [...found];
+}
+
+/** Builds a lookup for the one `exports` key that governs a subpath: an exact key, else the most specific pattern. */
+function subpathOwner(keys: readonly string[]): (subpath: string) => string | undefined {
+	const exact = new Set(keys.filter((key) => !key.includes('*')));
+	const patterns = keys
+		.filter((key) => key.split('*').length === 2)
+		.toSorted((a, b) => b.indexOf('*') - a.indexOf('*') || b.length - a.length)
+		.map((key) => ({ key, prefix: key.split('*')[0] ?? '', suffix: key.split('*')[1] ?? '' }));
+	return (subpath) =>
+		exact.has(subpath)
+			? subpath
+			: patterns.find(
+					({ key, prefix, suffix }) =>
+						subpath.length >= key.length && subpath.startsWith(prefix) && subpath.endsWith(suffix),
+				)?.key;
+}
+
+/** Lists every target reachable through the active conditions. */
+function activeTargets(node: unknown, lookup: ExportsLookup): string[] {
+	return typeof node === 'string'
+		? [node]
+		: activeBranches(node, lookup).flatMap((branch) => activeTargets(branch, lookup));
+}
+
+/** The values to try in order: array items, or those behind the active conditions. */
+function activeBranches(node: unknown, lookup: ExportsLookup): unknown[] {
+	if (Array.isArray(node)) {
+		return node;
+	}
+	return node === null || typeof node !== 'object'
+		? []
+		: Object.entries(node)
+				.filter(([condition]) => lookup.isActive(condition))
+				.map(([, value]) => value);
 }
 
 /** `true` when an `exports` value maps subpaths (`"."`, `"./x"`) rather than conditions. */
@@ -277,30 +351,21 @@ function isSubpathMap(node: unknown): node is Record<string, unknown> {
 }
 
 /**
- * Resolves a conditional `exports` value the way TypeScript does.
- * The first active condition in manifest order wins, unless it leads to no declaration file.
- * Returns `undefined` to keep searching; `null` in the manifest hides the subpath and ends the search.
+ * Resolves a conditional `exports` value the way TypeScript does, with `*` standing for `match`.
+ * The first active condition in manifest order wins, unless nothing is found behind it.
+ * An explicit `null` hides the subpath and ends the search.
  */
-function selectDeclarations(node: unknown, lookup: ExportsLookup): string[] | undefined {
-	if (typeof node === 'string') {
-		const declarations = lookup.declarationsAt(node);
-		return declarations.length > 0 ? declarations : undefined;
-	}
+function selectDeclaration(node: unknown, lookup: ExportsLookup, match?: string): Selection {
 	if (node === null) {
-		return [];
+		return null;
 	}
-	if (typeof node !== 'object') {
-		return undefined;
+	if (typeof node === 'string') {
+		return lookup.resolveTarget(match === undefined ? node : node.replaceAll('*', () => match));
 	}
-	const candidates = Array.isArray(node)
-		? node
-		: Object.entries(node)
-				.filter(([condition]) => lookup.isActive(condition))
-				.map(([, value]) => value);
-	for (const candidate of candidates) {
-		const declarations = selectDeclarations(candidate, lookup);
-		if (declarations !== undefined) {
-			return declarations;
+	for (const branch of activeBranches(node, lookup)) {
+		const selected = selectDeclaration(branch, lookup, match);
+		if (selected !== undefined) {
+			return selected;
 		}
 	}
 	return undefined;
@@ -367,6 +432,21 @@ function toDeclarationPath(target: string): string | undefined {
 		return `${target.slice(0, -'.js'.length)}.d.ts`;
 	}
 	return undefined;
+}
+
+/** Lists the TypeScript source files that TypeScript would pick for a target. */
+function toSourcePaths(target: string): string[] {
+	if (DTS_RE.test(target)) {
+		return [];
+	}
+	if (/\.(?:[mc]?ts|tsx)$/.test(target)) {
+		return [target];
+	}
+	const [, stem, kind] = /^(.*)\.([mc]?)jsx?$/.exec(target) ?? [];
+	if (stem === undefined) {
+		return [];
+	}
+	return kind ? [`${stem}.${kind}ts`] : [`${stem}.ts`, `${stem}.tsx`];
 }
 
 interface RawSpecifier {

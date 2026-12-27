@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, relative } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import { API, ModuleKind, ModuleResolutionKind } from 'typescript/sync';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { TypeScriptEngine } from '../src/engine.ts';
@@ -177,7 +177,50 @@ describe('exports conditions', () => {
 		{ default: './untyped.js' },
 	];
 
+	const FILES = ['index.js', 'untyped.js', 'index.d.ts', 'other.d.ts', 'new.d.ts'];
+	const WILDCARD_FILES = [
+		'dist/a.js',
+		'dist/b.js',
+		'dist/a.d.ts',
+		'types/b.d.ts',
+		'types/x/a.d.ts',
+	];
+	const WILDCARDS: unknown[] = [
+		// `a` and `b` each have a declaration file behind only one of the conditions.
+		{ './*': { default: './dist/*.js', types: './types/*.d.ts' } },
+		{ './*': { types: './types/*.d.ts', default: './dist/*.js' } },
+		// A more specific key takes a subpath away from the pattern.
+		{ './*': './dist/*.js', './a': null },
+		{ './*': './types/*.d.ts', './x/*': null },
+		{ './*': './types/*.d.ts', './x/*': './dist/*.js' },
+	];
+
 	it('select the declaration file TypeScript itself selects', async () => {
+		await expectSameSelection(
+			CASES.map((conditions) => ({ '.': conditions })),
+			FILES,
+			[''],
+		);
+	});
+
+	it('select separately for every subpath a wildcard covers', async () => {
+		await expectSameSelection(WILDCARDS, WILDCARD_FILES, ['/a', '/b', '/x/a', '/x/b']);
+	});
+
+	it('stop at TypeScript source without scanning it', async () => {
+		const sourceFirst = [
+			{ '.': { default: index, types: other } },
+			{ '.': { types: './index.ts', default: './untyped.js' } },
+		];
+		await expectSameSelection(sourceFirst, ['index.js', 'index.ts', 'other.d.ts'], ['']);
+	});
+
+	/** Compares the scanned files with what TypeScript resolves for `subpaths` of each `exports` map. */
+	async function expectSameSelection(
+		exportsMaps: readonly unknown[],
+		files: readonly string[],
+		subpaths: readonly string[],
+	): Promise<void> {
 		const dir = realpathSync(mkdtempSync(join(tmpdir(), 'exports-conditions-')));
 		const api = new API({ cwd: dir });
 		try {
@@ -186,31 +229,28 @@ describe('exports conditions', () => {
 				moduleResolution: ModuleResolutionKind.NodeNext,
 				module: ModuleKind.NodeNext,
 			});
-			for (const [number, conditions] of CASES.entries()) {
-				const root = join(dir, 'node_modules', `p${number}`);
-				mkdirSync(root, { recursive: true });
-				const manifest = { name: `p${number}`, exports: { '.': conditions } };
-				writeFileSync(join(root, 'package.json'), JSON.stringify(manifest));
-				for (const name of ['index.js', 'untyped.js', 'index.d.ts', 'other.d.ts', 'new.d.ts']) {
-					writeFileSync(join(root, name), 'export {};\n');
+			for (const [number, exports] of exportsMaps.entries()) {
+				const name = `p${number}`;
+				const root = join(dir, 'node_modules', name);
+				for (const file of files) {
+					mkdirSync(dirname(join(root, file)), { recursive: true });
+					writeFileSync(join(root, file), 'export {};\n');
 				}
-				const { resolvedModule } = resolver.resolveModuleName(`p${number}`, dir, ModuleKind.ESNext);
-				const file = resolvedModule?.resolvedFileName ?? '';
-				const scan = scanTypeSurface(
-					engine,
-					nodeFileSystem,
-					root,
-					readManifest(nodeFileSystem, root),
-				);
-				expect(scan.files, JSON.stringify(conditions)).toEqual(
-					file.endsWith('.d.ts') ? [basename(file)] : [],
-				);
+				writeFileSync(join(root, 'package.json'), JSON.stringify({ name, exports }));
+				const expected = subpaths
+					.map((subpath) => resolver.resolveModuleName(name + subpath, dir, ModuleKind.ESNext))
+					.map(({ resolvedModule }) => resolvedModule?.resolvedFileName ?? '')
+					.filter((file) => file.endsWith('.d.ts'))
+					.map((file) => relative(root, file));
+				const manifest = readManifest(nodeFileSystem, root);
+				const scan = scanTypeSurface(engine, nodeFileSystem, root, manifest);
+				expect(scan.files.toSorted(), JSON.stringify(exports)).toEqual(expected.toSorted());
 			}
 		} finally {
 			api.close();
 			rmSync(dir, { recursive: true, force: true });
 		}
-	});
+	}
 });
 
 describe.skipIf(process.platform === 'win32')('createNativeEngine over an in-memory tree', () => {

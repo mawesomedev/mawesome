@@ -28,18 +28,13 @@ function toPosix(path: string): string {
 }
 
 /**
- * Expands an `exports` subpath-pattern target (one `*`, e.g. `./dist/*.js`) into the
- * concrete `./`-prefixed file targets in the package that match it; `*` matches any run of
- * characters including `/` (Node semantics). A target without `*` is returned unchanged.
+ * Lists what `*` stands for in each package file matching a one-`*` target (e.g. `./dist/*.js`).
+ * `*` matches any run of characters including `/` (Node semantics).
  */
-export function expandPatternTarget(fs: FileSystem, root: string, target: string): string[] {
+export function patternMatches(fs: FileSystem, root: string, target: string): string[] {
 	const star = target.indexOf('*');
-	if (star === -1) {
-		return [target];
-	}
-	// Node allows exactly one `*` in a pattern target; a malformed multi-star target
-	// can't be faithfully expanded, so it contributes no entry points.
-	if (target.indexOf('*', star + 1) !== -1) {
+	// Node allows exactly one `*` in a pattern target, so a malformed one matches nothing.
+	if (star === -1 || target.indexOf('*', star + 1) !== -1) {
 		return [];
 	}
 	const prefix = target.slice(0, star).replace(/^\.\//, '');
@@ -53,8 +48,21 @@ export function expandPatternTarget(fs: FileSystem, root: string, target: string
 			posix.startsWith(prefix) &&
 			posix.endsWith(suffix)
 		) {
-			out.push(`./${posix}`);
+			out.push(posix.slice(prefix.length, posix.length - suffix.length));
 		}
 	}
 	return out;
+}
+
+/**
+ * Expands a subpath-pattern target into the concrete `./`-prefixed file targets that match it.
+ * A target without `*` is returned unchanged.
+ */
+export function expandPatternTarget(fs: FileSystem, root: string, target: string): string[] {
+	if (!target.includes('*')) {
+		return [target];
+	}
+	return patternMatches(fs, root, target).map(
+		(match) => `./${target.replace(/^\.\//, '').replace('*', () => match)}`,
+	);
 }

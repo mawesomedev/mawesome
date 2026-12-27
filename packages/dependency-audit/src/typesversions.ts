@@ -65,9 +65,17 @@ interface Version {
 /** Sorts before every other version with the same numbers. */
 const LOWEST_PRERELEASE = ['0'];
 
+/** A possibly incomplete version: `7`, `7.x`, `7.1` or `7.1.2-beta+build`. */
+interface PartialVersion extends Version {
+	/** How many leading numbers were given before a missing or wildcard one. */
+	readonly given: number;
+}
+
 // Only a full `major.minor.patch` may carry a `-prerelease` and `+build` suffix.
-const COMPARATOR_RE =
-	/^(>=|<=|[><=~^])?(0|[1-9]\d*|[x*])(?:\.(0|[1-9]\d*|[x*])(?:\.(0|[1-9]\d*|[x*])(?:-([a-z0-9.-]+))?(?:\+[a-z0-9.-]+)?)?)?$/i;
+const PARTIAL_RE =
+	/^(0|[1-9]\d*|[x*])(?:\.(0|[1-9]\d*|[x*])(?:\.(0|[1-9]\d*|[x*])(?:-([a-z0-9.-]+))?(?:\+[a-z0-9.-]+)?)?)?$/i;
+
+type VersionTest = (version: Version) => boolean;
 
 /** `true` if a TypeScript `version` satisfies a range used by `typesVersions` keys and `types@…` conditions. */
 export function satisfiesTypesVersion(version: string, range: string): boolean {
@@ -77,83 +85,107 @@ export function satisfiesTypesVersion(version: string, range: string): boolean {
 	}
 	const alternatives = range
 		.split('||')
-		.map((alternative) =>
-			alternative
-				.trim()
-				.replace(/^(\S+)\s+-\s+(\S+)$/, '>=$1 <=$2')
-				.split(/\s+/)
-				.filter(Boolean),
-		)
-		.filter((comparators) => comparators.length > 0);
+		.map((alternative) => alternative.trim())
+		.filter((alternative) => alternative !== '')
+		.map(parseAlternative);
 	// One malformed comparator invalidates the whole range, even next to an alternative that matches.
-	if (!alternatives.flat().every((comparator) => COMPARATOR_RE.test(comparator))) {
+	if (alternatives.includes(undefined)) {
 		return false;
 	}
-	return (
-		alternatives.length === 0 ||
-		alternatives.some((comparators) =>
-			comparators.every((comparator) => satisfiesComparator(parsed, comparator)),
-		)
-	);
+	return alternatives.length === 0 || alternatives.some((matches) => matches?.(parsed));
 }
 
-function satisfiesComparator(version: Version, comparator: string): boolean {
-	const match = COMPARATOR_RE.exec(comparator);
-	if (match === null) {
-		return false;
-	}
-	const operator = match[1] ?? '=';
-	// The numbers before the first missing or wildcard component: `7.x` and `7` both give `[7]`.
-	const parts = match.slice(2, 5);
-	const wildcard = parts.findIndex((part) => part === undefined || /[x*]/i.test(part));
-	const given = (wildcard === -1 ? parts : parts.slice(0, wildcard)).map(Number);
-	if (given.length === 0) {
-		return operator !== '<' && operator !== '>';
-	}
-	const numbers: Version['numbers'] = [given[0] ?? 0, given[1] ?? 0, given[2] ?? 0];
-	const floor: Version = { numbers, prerelease: match[5]?.split('.') ?? [] };
-	const last = given.length - 1;
+/** Parses `6 - 7` or space-separated comparators; `undefined` when malformed. */
+function parseAlternative(text: string): VersionTest | undefined {
+	const hyphen = /^(\S+)\s+-\s+(\S+)$/.exec(text);
+	const tests =
+		hyphen === null
+			? text.split(/\s+/).map(parseComparator)
+			: [parseHyphen(hyphen[1] ?? '', hyphen[2] ?? '')];
+	return tests.includes(undefined)
+		? undefined
+		: (version) => tests.every((matches) => matches?.(version));
+}
 
+/** Unlike `>=7 <=8`, the bounds of `7 - 8` are releases: it excludes 7.0.0-beta and includes 9.0.0-beta. */
+function parseHyphen(left: string, right: string): VersionTest | undefined {
+	const from = parsePartial(left);
+	const to = parsePartial(right);
+	if (from === undefined || to === undefined) {
+		return undefined;
+	}
+	return (version) =>
+		compareVersions(version, from) >= 0 &&
+		(to.given === 0 ||
+			(to.given === 3
+				? compareVersions(version, to) <= 0
+				: compareVersions(version, bump(to, to.given - 1)) < 0));
+}
+
+function parseComparator(text: string): VersionTest | undefined {
+	const operator = /^(?:>=|<=|[><=~^])?/.exec(text)?.[0] ?? '';
+	const operand = parsePartial(text.slice(operator.length));
+	if (operand === undefined) {
+		return undefined;
+	}
+	const { given, numbers } = operand;
+	if (given === 0) {
+		return () => operator !== '<' && operator !== '>';
+	}
 	if (operator === '~' || operator === '^') {
-		const firstNonZero = given.findIndex((part) => part > 0);
+		const firstNonZero = numbers.slice(0, given).findIndex((part) => part > 0);
+		const last = given - 1;
 		const fixed = operator === '~' ? Math.min(last, 1) : firstNonZero === -1 ? last : firstNonZero;
-		return (
-			compareVersions(version, floor) >= 0 &&
-			compareVersions(version, { numbers: bump(numbers, fixed), prerelease: [] }) < 0
-		);
+		return (version) =>
+			compareVersions(version, operand) >= 0 && compareVersions(version, bump(operand, fixed)) < 0;
 	}
 
 	// A partial version covers every version it prefixes, so `<=7.1` includes 7.1.2 and `>7.1` does not.
-	const isPartial = wildcard !== -1;
-	const isBelow = isPartial
-		? compareVersions(version, { numbers, prerelease: LOWEST_PRERELEASE }) < 0
-		: compareVersions(version, floor) < 0;
-	const isAbove = isPartial
-		? compareVersions(version, {
-				numbers: bump(numbers, last),
-				prerelease: LOWEST_PRERELEASE,
-			}) >= 0
-		: compareVersions(version, floor) > 0;
+	const isPartial = given < 3;
+	const lowest = isPartial ? { numbers, prerelease: LOWEST_PRERELEASE } : operand;
+	const next = { ...bump(operand, given - 1), prerelease: LOWEST_PRERELEASE };
+	const isBelow: VersionTest = (version) => compareVersions(version, lowest) < 0;
+	const isAbove: VersionTest = (version) =>
+		isPartial ? compareVersions(version, next) >= 0 : compareVersions(version, operand) > 0;
 	switch (operator) {
 		case '>=':
-			return !isBelow;
+			return (version) => !isBelow(version);
 		case '<':
 			return isBelow;
 		case '<=':
-			return !isAbove;
+			return (version) => !isAbove(version);
 		case '>':
 			return isAbove;
 		default:
-			return !isBelow && !isAbove;
+			return (version) => !isBelow(version) && !isAbove(version);
 	}
 }
 
-/** The next version after incrementing the component at `index`, e.g. `7.1.2` at 1 gives `7.2.0`. */
-function bump([major, minor, patch]: Version['numbers'], index: number): Version['numbers'] {
-	if (index === 0) {
-		return [major + 1, 0, 0];
+function parsePartial(text: string): PartialVersion | undefined {
+	const match = PARTIAL_RE.exec(text);
+	if (match === null) {
+		return undefined;
 	}
-	return index === 1 ? [major, minor + 1, 0] : [major, minor, patch + 1];
+	const parts = match.slice(1, 4);
+	const wildcard = parts.findIndex((part) => part === undefined || /[x*]/i.test(part));
+	const given = wildcard === -1 ? parts.length : wildcard;
+	const numberAt = (index: number): number => (index < given ? Number(parts[index]) : 0);
+	return {
+		given,
+		numbers: [numberAt(0), numberAt(1), numberAt(2)],
+		prerelease: match[4]?.split('.') ?? [],
+	};
+}
+
+/** The next release after incrementing the number at `index`, e.g. `7.1.2` at 1 gives `7.2.0`. */
+function bump({ numbers: [major, minor, patch] }: Version, index: number): Version {
+	const numbers: Version['numbers'] =
+		index === 0
+			? [major + 1, 0, 0]
+			: index === 1
+				? [major, minor + 1, 0]
+				: [major, minor, patch + 1];
+	return { numbers, prerelease: [] };
 }
 
 function parseVersion(version: string): Version | undefined {
