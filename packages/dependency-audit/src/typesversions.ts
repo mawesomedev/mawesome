@@ -56,54 +56,86 @@ export function activeTypesVersions(
 	return undefined;
 }
 
-/** `true` if `version` satisfies a `typesVersions` range key (`*`, `>=4.0`, `<5.0`, `4.5`…). */
-function satisfiesTypesVersion(version: string, range: string): boolean {
-	const trimmed = range.trim();
-	if (trimmed === '*' || trimmed === '') {
-		return true;
-	}
+type Version = readonly [major: number, minor: number, patch: number];
+
+const COMPARATOR_RE =
+	/^(>=|<=|[><=~^])?(0|[1-9]\d*|[xX*])(?:\.(0|[1-9]\d*|[xX*]))?(?:\.(0|[1-9]\d*|[xX*]))?$/;
+
+/** `true` if a TypeScript `version` satisfies a range used by `typesVersions` keys and `types@…` conditions. */
+export function satisfiesTypesVersion(version: string, range: string): boolean {
 	const parsed = parseVersion(version);
 	if (parsed === undefined) {
 		return false;
 	}
-	return trimmed.split(/\s+/).every((comparator) => satisfiesComparator(parsed, comparator));
+	const alternatives = range
+		.split('||')
+		.map((alternative) =>
+			alternative
+				.trim()
+				.replace(/^(\S+)\s+-\s+(\S+)$/, '>=$1 <=$2')
+				.split(/\s+/)
+				.filter(Boolean),
+		)
+		.filter((comparators) => comparators.length > 0);
+	// One malformed comparator invalidates the whole range, even next to an alternative that matches.
+	if (!alternatives.flat().every((comparator) => COMPARATOR_RE.test(comparator))) {
+		return false;
+	}
+	return (
+		alternatives.length === 0 ||
+		alternatives.some((comparators) =>
+			comparators.every((comparator) => satisfiesComparator(parsed, comparator)),
+		)
+	);
 }
 
-function satisfiesComparator(version: [number, number, number], comparator: string): boolean {
-	// End-anchored so a malformed comparator (e.g. `>=4.0junk`) fails rather than matching
-	// its valid prefix and wrongly activating a mapping.
-	const match = /^(>=|<=|>|<|=)?\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?\s*$/.exec(comparator);
+function satisfiesComparator(version: Version, comparator: string): boolean {
+	const match = COMPARATOR_RE.exec(comparator);
 	if (match === null) {
 		return false;
 	}
-	const op = match[1] ?? '=';
-	const major = Number(match[2]);
-	const minorRaw = match[3];
-	const patchRaw = match[4];
-	const target: [number, number, number] = [major, Number(minorRaw ?? 0), Number(patchRaw ?? 0)];
-	const cmp = compareVersions(version, target);
-	switch (op) {
+	const operator = match[1] ?? '=';
+	// The numbers before the first missing or wildcard component: `7.x` and `7` both give `[7]`.
+	const parts = match.slice(2);
+	const wildcard = parts.findIndex((part) => part === undefined || /[xX*]/.test(part));
+	const given = (wildcard === -1 ? parts : parts.slice(0, wildcard)).map(Number);
+	if (given.length === 0) {
+		return operator !== '<' && operator !== '>';
+	}
+	const floor: Version = [given[0] ?? 0, given[1] ?? 0, given[2] ?? 0];
+	const atLeastFloor = compareVersions(version, floor) >= 0;
+	// A partial version covers every version it prefixes, so `<=7.1` includes 7.1.2 and `>7.1` does not.
+	const isBelowNext = (index: number): boolean => compareVersions(version, bump(floor, index)) < 0;
+	const last = given.length - 1;
+	switch (operator) {
 		case '>=':
-			return cmp >= 0;
-		case '<=':
-			return cmp <= 0;
-		case '>':
-			return cmp > 0;
+			return atLeastFloor;
 		case '<':
-			return cmp < 0;
+			return !atLeastFloor;
+		case '<=':
+			return isBelowNext(last);
+		case '>':
+			return !isBelowNext(last);
+		case '~':
+			return atLeastFloor && isBelowNext(Math.min(last, 1));
+		case '^': {
+			const firstNonZero = given.findIndex((part) => part > 0);
+			return atLeastFloor && isBelowNext(firstNonZero === -1 ? last : firstNonZero);
+		}
 		default:
-			// A bare version is a prefix range: `4` → any 4.x, `4.5` → any 4.5.x.
-			if (minorRaw === undefined) {
-				return version[0] === major;
-			}
-			if (patchRaw === undefined) {
-				return version[0] === major && version[1] === target[1];
-			}
-			return cmp === 0;
+			return atLeastFloor && isBelowNext(last);
 	}
 }
 
-function parseVersion(version: string): [number, number, number] | undefined {
+/** The next version after incrementing the component at `index`, e.g. `7.1.2` at 1 gives `7.2.0`. */
+function bump([major, minor, patch]: Version, index: number): Version {
+	if (index === 0) {
+		return [major + 1, 0, 0];
+	}
+	return index === 1 ? [major, minor + 1, 0] : [major, minor, patch + 1];
+}
+
+function parseVersion(version: string): Version | undefined {
 	const match = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/.exec(version.trim());
 	if (match === null) {
 		return undefined;
@@ -111,12 +143,6 @@ function parseVersion(version: string): [number, number, number] | undefined {
 	return [Number(match[1]), Number(match[2] ?? 0), Number(match[3] ?? 0)];
 }
 
-function compareVersions(a: [number, number, number], b: [number, number, number]): number {
-	for (let i = 0; i < 3; i++) {
-		const diff = (a[i] ?? 0) - (b[i] ?? 0);
-		if (diff !== 0) {
-			return diff < 0 ? -1 : 1;
-		}
-	}
-	return 0;
+function compareVersions(a: Version, b: Version): number {
+	return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
 }

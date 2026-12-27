@@ -9,6 +9,7 @@ import { createMemoryFileSystem } from '../src/fs.ts';
 import { readManifest } from '../src/manifest.ts';
 import { scanRuntimeSurface } from '../src/runtime-surface.ts';
 import { scanTypeSurface } from '../src/surface.ts';
+import { activeTypesVersions } from '../src/typesversions.ts';
 
 /** Writes a minimal typed package at `dir`. */
 function addPackage(dir: string): void {
@@ -27,6 +28,108 @@ afterEach(() => {
 });
 
 /* The in-memory filesystem is POSIX-only (see browser.test.ts). */
+describe.skipIf(process.platform === 'win32')('TypeScript version ranges', () => {
+	const RANGES = [
+		'*',
+		'7',
+		'7.x',
+		'7.1',
+		'=7.1',
+		'7.1.x',
+		'<=7',
+		'<=7.1',
+		'<7',
+		'<7.1',
+		'<8',
+		'>6',
+		'>7',
+		'>7.1',
+		'>=7',
+		'>=7.1',
+		'>=7.1.99',
+		'>=8',
+		'~7',
+		'~7.1',
+		'~7.0',
+		'^6',
+		'^7',
+		'^7.0',
+		'^0.1',
+		'^0.0.3',
+		'6 - 7',
+		'6.0 - 7.0',
+		'>=5 <7',
+		'>=5 <8',
+		'<5 || >=7',
+		'5 || 6',
+		'>= 7',
+		'>=7junk',
+		'>=v7',
+		'>=07',
+		'7 || nope',
+		'<5 ||',
+		'nope',
+	];
+
+	it('match exactly when TypeScript itself matches them', async () => {
+		const fs = createMemoryFileSystem();
+		// `old.d.ts` never exists, so a package resolves only when its range matches.
+		const manifests = RANGES.flatMap((range) => [
+			{ exports: { '.': { [`types@${range}`]: './new.d.ts', types: './old.d.ts' } } },
+			{ types: './old.d.ts', typesVersions: { [range]: { '*': ['new.d.ts'] } } },
+		]);
+		for (const [index, manifest] of manifests.entries()) {
+			const root = `/work/node_modules/p${index}`;
+			fs.writeFile(`${root}/package.json`, JSON.stringify({ name: `p${index}`, ...manifest }));
+			fs.writeFile(`${root}/new.d.ts`, 'import "new";\n');
+		}
+		const native = await createNativeEngine(fs, '/work');
+		engine = native;
+		const resolver = native.createTypeResolver([]);
+		const typescript = manifests.map((_, index) => resolver.resolvesToDeclaration(`p${index}`));
+		const ours = manifests.map((manifest, index) => {
+			if (!('exports' in manifest)) {
+				return activeTypesVersions(manifest.typesVersions, native.version) !== undefined;
+			}
+			const root = `/work/node_modules/p${index}`;
+			return scanTypeSurface(native, fs, root, readManifest(fs, root)).externals.length > 0;
+		});
+		const label = (matches: boolean[]) =>
+			matches.map((match, index) => `${JSON.stringify(manifests[index])}: ${match}`);
+		expect(label(ours)).toEqual(label(typescript));
+		expect(new Set(ours)).toEqual(new Set([true, false]));
+	});
+
+	it('does not call types unbuilt when they only target another TypeScript version', async () => {
+		const fs = createMemoryFileSystem();
+		const exports = { '.': { 'types@<7': './old.d.ts', default: './index.js' } };
+		fs.writeFile('/pkg/package.json', JSON.stringify({ name: 'p', exports }));
+		fs.writeFile('/pkg/old.d.ts', 'export {};\n');
+		engine = await createNativeEngine(fs, '/work');
+		const { coverage } = scanTypeSurface(engine, fs, '/pkg', readManifest(fs, '/pkg'));
+		expect(coverage).toBe('unreachable');
+	});
+
+	it('prefers whichever matching types condition the manifest lists first', async () => {
+		const fs = createMemoryFileSystem();
+		fs.writeFile('/pkg/new.d.ts', 'import "new";\n');
+		fs.writeFile('/pkg/old.d.ts', 'import "old";\n');
+		engine = await createNativeEngine(fs, '/work');
+		const scan = (conditions: Record<string, string>): string[] => {
+			fs.writeFile(
+				'/pkg/package.json',
+				JSON.stringify({ name: 'p', exports: { '.': conditions } }),
+			);
+			return scanTypeSurface(engine!, fs, '/pkg', readManifest(fs, '/pkg')).externals.map(
+				(external) => external.specifier,
+			);
+		};
+		expect(scan({ 'types@>=7': './new.d.ts', types: './old.d.ts' })).toEqual(['new']);
+		expect(scan({ 'types@<7': './new.d.ts', types: './old.d.ts' })).toEqual(['old']);
+		expect(scan({ types: './old.d.ts', 'types@>=7': './new.d.ts' })).toEqual(['old']);
+	});
+});
+
 describe.skipIf(process.platform === 'win32')('createNativeEngine over an in-memory tree', () => {
 	it('does not treat JSDoc imports in JS files as runtime imports', async () => {
 		const fs = createMemoryFileSystem();

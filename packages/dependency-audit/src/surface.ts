@@ -4,7 +4,7 @@ import type { FileSystem } from './fs.ts';
 import { expandPatternTarget, isWithin, publishedPredicate } from './fsutil.ts';
 import type { Manifest } from './manifest.ts';
 import type { TypeResolutionMode, UncheckedSpecifier } from './types.ts';
-import { activeTypesVersions } from './typesversions.ts';
+import { activeTypesVersions, satisfiesTypesVersion } from './typesversions.ts';
 
 /** How an external requirement was expressed — affects how it is resolved. */
 export type SpecifierKind = 'module' | 'type-reference';
@@ -114,13 +114,14 @@ export function scanTypeSurface(
 		}
 	}
 
-	const coverage = typeCoverage(fs, root, manifest, visited.size > 0, published);
+	const coverage = typeCoverage(engine.version, fs, root, manifest, visited.size > 0, published);
 	const externals = [...externalsByKey.values()];
 	return { files: [...visited].map((f) => relative(root, f)), externals, unchecked, coverage };
 }
 
 /** Classifies why a type surface was empty, so "clean" is never confused with "nothing to audit". */
 function typeCoverage(
+	tsVersion: string,
 	fs: FileSystem,
 	root: string,
 	manifest: Manifest,
@@ -133,7 +134,7 @@ function typeCoverage(
 	// TS skips `types`/`typings` when `exports` exists, so a built legacy entry is hidden, not missing.
 	if (
 		manifest.exports !== undefined &&
-		!exportsDeclaresTypes(manifest.exports) &&
+		!exportsDeclaresTypes(manifest.exports, tsVersion) &&
 		[manifest.types, manifest.typings].some(
 			(target) => legacyDeclarationPath(fs, root, target, published) !== undefined,
 		)
@@ -141,7 +142,7 @@ function typeCoverage(
 		return 'ignored-by-exports';
 	}
 	// A declared types entry that did not resolve means the build output is absent.
-	if (manifestDeclaresTypes(manifest)) {
+	if (manifestDeclaresTypes(manifest, tsVersion)) {
 		return 'not-built';
 	}
 	// Published declarations exist on disk but nothing in the manifest exposes them.
@@ -151,30 +152,44 @@ function typeCoverage(
 	return 'none';
 }
 
-/** `true` when the manifest explicitly declares type declarations (field or `types` condition). */
-export function manifestDeclaresTypes(manifest: Manifest): boolean {
+/** `true` when the manifest explicitly declares type declarations, for `tsVersion` if given (field or `types` condition). */
+export function manifestDeclaresTypes(manifest: Manifest, tsVersion?: string): boolean {
 	if (manifest.types !== undefined || manifest.typings !== undefined) {
 		return true;
 	}
 	if (manifest.typesVersions !== undefined) {
 		return true;
 	}
-	return manifest.exports !== undefined && exportsDeclaresTypes(manifest.exports);
+	return manifest.exports !== undefined && exportsDeclaresTypes(manifest.exports, tsVersion);
 }
 
 /** `true` if any conditional `exports` branch carries a `types` condition. */
-function exportsDeclaresTypes(node: unknown): boolean {
+function exportsDeclaresTypes(node: unknown, tsVersion?: string): boolean {
 	if (node === null || typeof node !== 'object') {
 		return false;
 	}
 	if (Array.isArray(node)) {
-		return node.some(exportsDeclaresTypes);
+		return node.some((item) => exportsDeclaresTypes(item, tsVersion));
 	}
-	const record = node as Record<string, unknown>;
-	if ('types' in record) {
-		return true;
-	}
-	return Object.values(record).some(exportsDeclaresTypes);
+	return Object.entries(node).some(([key, value]) =>
+		isTypesCondition(key)
+			? tsVersion === undefined || matchesTypesCondition(key, tsVersion)
+			: exportsDeclaresTypes(value, tsVersion),
+	);
+}
+
+const VERSIONED_TYPES_PREFIX = 'types@';
+
+/** `true` for `types` and for its version-specific form, e.g. `types@>=7`. */
+function isTypesCondition(key: string): boolean {
+	return key === 'types' || key.startsWith(VERSIONED_TYPES_PREFIX);
+}
+
+/** `true` when a types condition applies to the running TypeScript version. */
+function matchesTypesCondition(key: string, tsVersion: string): boolean {
+	return (
+		key === 'types' || satisfiesTypesVersion(tsVersion, key.slice(VERSIONED_TYPES_PREFIX.length))
+	);
 }
 
 /** Discovers absolute paths of the declaration entry points from the manifest. */
@@ -201,7 +216,7 @@ function typeEntryPoints(
 		// `exports` encapsulates the package: only its (profile-selected) targets are the
 		// surface. Legacy `types`/`typings` and `typesVersions` are ignored when `exports`
 		// is present (TS does extension substitution from the JS target instead).
-		for (const target of exportsTypeTargets(manifest.exports, active)) {
+		for (const target of exportsTypeTargets(manifest.exports, active, tsVersion)) {
 			expandPatternTarget(fs, root, target).forEach(addTarget);
 		}
 		return [...found];
@@ -236,19 +251,23 @@ function typeEntryPoints(
 }
 
 /** Selects the type-surface target(s) from an `exports` field for the v1 profile. */
-function exportsTypeTargets(exportsField: unknown, active: ReadonlySet<string>): string[] {
+function exportsTypeTargets(
+	exportsField: unknown,
+	active: ReadonlySet<string>,
+	tsVersion: string,
+): string[] {
 	if (isSubpathMap(exportsField)) {
 		const targets: string[] = [];
 		for (const value of Object.values(exportsField)) {
 			// Pattern subpath keys (`./*`) are included; their target is expanded later.
-			const target = selectConditionTarget(value, active);
+			const target = selectConditionTarget(value, active, tsVersion);
 			if (target !== undefined) {
 				targets.push(target);
 			}
 		}
 		return targets;
 	}
-	const target = selectConditionTarget(exportsField, active);
+	const target = selectConditionTarget(exportsField, active, tsVersion);
 	return target === undefined ? [] : [target];
 }
 
@@ -263,13 +282,17 @@ function isSubpathMap(node: unknown): node is Record<string, unknown> {
 }
 
 /** Resolves a conditional `exports` value to one target, `types` first then ESM order. */
-function selectConditionTarget(node: unknown, active: ReadonlySet<string>): string | undefined {
+function selectConditionTarget(
+	node: unknown,
+	active: ReadonlySet<string>,
+	tsVersion: string,
+): string | undefined {
 	if (typeof node === 'string') {
 		return node;
 	}
 	if (Array.isArray(node)) {
 		for (const item of node) {
-			const target = selectConditionTarget(item, active);
+			const target = selectConditionTarget(item, active, tsVersion);
 			if (target !== undefined) {
 				return target;
 			}
@@ -278,15 +301,17 @@ function selectConditionTarget(node: unknown, active: ReadonlySet<string>): stri
 	}
 	if (node !== null && typeof node === 'object') {
 		const record = node as Record<string, unknown>;
-		if ('types' in record) {
-			const target = selectConditionTarget(record['types'], active);
-			if (target !== undefined) {
-				return target;
+		for (const [key, value] of Object.entries(record)) {
+			if (isTypesCondition(key) && matchesTypesCondition(key, tsVersion)) {
+				const target = selectConditionTarget(value, active, tsVersion);
+				if (target !== undefined) {
+					return target;
+				}
 			}
 		}
 		for (const [key, value] of Object.entries(record)) {
 			if (!key.startsWith('.') && key !== 'types' && active.has(key)) {
-				const target = selectConditionTarget(value, active);
+				const target = selectConditionTarget(value, active, tsVersion);
 				if (target !== undefined) {
 					return target;
 				}
