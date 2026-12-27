@@ -1,11 +1,11 @@
 /**
  * CLI ↔ browser parity harness for the dependency-audit playground.
  *
- * Both paths share the analysis core (`auditPackage`); only the environment adapters differ —
- * the CLI fetches via pacote over the real filesystem, the browser fetches from a CDN into an
- * in-memory tree (see ../src/lib/dependency-audit/engine.ts). A divergence therefore means an
- * adapter fed the core a different tree (or resolved a different version), never that the
- * analysis disagrees. This harness runs a corpus through both and asserts they agree, so the
+ * Both paths share the analysis core; the environment adapters and the TypeScript engine differ.
+ * The CLI fetches via pacote over the real filesystem and runs TypeScript 7, the browser fetches from
+ * a CDN into an in-memory tree and runs TypeScript 6 (see ../src/lib/dependency-audit/engine.ts).
+ * A divergence therefore means an adapter fed the core a different tree (or resolved a different
+ * version), or the two TypeScript engines disagree. This harness runs a corpus through both and asserts they agree, so the
  * two stay locked together — it would have caught the `package/` tar-root and `pathe` bugs.
  *
  * Opt-in and network-bound: run it by hand (`node scripts/parity.ts`), never in `pnpm verify`.
