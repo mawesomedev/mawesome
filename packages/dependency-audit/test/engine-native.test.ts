@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { TypeScriptEngine } from '../src/engine.ts';
 import { createNativeEngine } from '../src/engine-native.ts';
 import { nodeFileSystem } from '../src/fs-node.ts';
-import { createMemoryFileSystem } from '../src/fs.ts';
+import { createMemoryFileSystem, type WritableFileSystem } from '../src/fs.ts';
 import { readManifest } from '../src/manifest.ts';
 import { scanRuntimeSurface } from '../src/runtime-surface.ts';
 import { scanTypeSurface } from '../src/surface.ts';
@@ -21,6 +21,14 @@ function addPackage(dir: string): void {
 	writeFileSync(join(dir, 'index.d.ts'), 'export {};\n');
 }
 
+/** An in-memory tree whose `/work` holds only the package `name`. */
+function treeWith(name: string): WritableFileSystem {
+	const fs = createMemoryFileSystem();
+	const root = `/work/node_modules/${name}`;
+	fs.writeFile(`${root}/package.json`, JSON.stringify({ name, types: './index.d.ts' }));
+	fs.writeFile(`${root}/index.d.ts`, 'export {};\n');
+	return fs;
+}
 let engine: TypeScriptEngine | undefined;
 afterEach(() => {
 	engine?.dispose?.();
@@ -174,6 +182,82 @@ describe.skipIf(process.platform === 'win32')('createNativeEngine over an in-mem
 			're-export': 'import',
 			inline: 'require',
 		});
+	});
+});
+
+describe.skipIf(process.platform === 'win32')('createNativeEngine sharing one compiler', () => {
+	it('keeps overlapping audits of the same path apart', async () => {
+		const engines = await Promise.all(
+			['a', 'b'].map((name) => createNativeEngine(treeWith(name), '/work')),
+		);
+		try {
+			const [a, b] = engines.map((each) => each.createTypeResolver([]));
+			// Interleaved, so a lookup cached for one tree would leak into the other.
+			expect(['a', 'b'].map((name) => a?.resolvesToDeclaration(name))).toEqual([true, false]);
+			expect(['a', 'b'].map((name) => b?.resolvesToDeclaration(name))).toEqual([false, true]);
+			expect(a?.resolvesTypeReference('a')).toBe(true);
+			expect(b?.resolvesTypeReference('a')).toBe(false);
+		} finally {
+			for (const each of engines) {
+				each.dispose?.();
+			}
+		}
+	});
+
+	it('finds an `@types` package whose `exports` hide its declarations', async () => {
+		const fs = createMemoryFileSystem();
+		const root = '/work/node_modules/@types/foo';
+		fs.writeFile(
+			`${root}/package.json`,
+			JSON.stringify({
+				name: '@types/foo',
+				types: './index.d.ts',
+				exports: { './other': './x.js' },
+			}),
+		);
+		fs.writeFile(`${root}/index.d.ts`, 'export {};\n');
+		engine = await createNativeEngine(fs, '/work');
+		expect(engine.createTypeResolver([]).resolvesTypeReference('foo')).toBe(true);
+	});
+
+	it('supports a filesystem that runs its own lookup', async () => {
+		const inner = await createNativeEngine(treeWith('b'), '/work');
+		const innerResolver = inner.createTypeResolver([]);
+		const tree = treeWith('a');
+		const nesting: WritableFileSystem = {
+			...tree,
+			isFile(path) {
+				innerResolver.resolvesToDeclaration('b');
+				return tree.isFile(path);
+			},
+		};
+		try {
+			engine = await createNativeEngine(nesting, '/work');
+			expect(engine.createTypeResolver([]).resolvesToDeclaration('a')).toBe(true);
+		} finally {
+			inner.dispose?.();
+		}
+	});
+
+	it('reports a filesystem error to its own audit only', async () => {
+		const broken: WritableFileSystem = {
+			...treeWith('a'),
+			isFile() {
+				throw new Error('disk failure');
+			},
+		};
+		const [failing, healthy] = await Promise.all([
+			createNativeEngine(broken, '/work'),
+			createNativeEngine(treeWith('a'), '/work'),
+		]);
+		try {
+			const resolver = failing.createTypeResolver([]);
+			expect(() => resolver.resolvesToDeclaration('a')).toThrow('disk failure');
+			expect(healthy.createTypeResolver([]).resolvesToDeclaration('a')).toBe(true);
+		} finally {
+			failing.dispose?.();
+			healthy.dispose?.();
+		}
 	});
 });
 
