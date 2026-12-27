@@ -4,7 +4,7 @@ import type { FileSystem } from './fs.ts';
 /** `true` if `target` is strictly inside `root` (guards against `../` escapes). */
 export function isWithin(root: string, target: string): boolean {
 	const rel = relative(resolve(root), resolve(target));
-	return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+	return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
 /**

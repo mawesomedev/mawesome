@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createMemoryFileSystem } from '../src/fs.ts';
-import { expandPatternTarget } from '../src/fsutil.ts';
+import { expandPatternTarget, isWithin } from '../src/fsutil.ts';
 
 describe('expandPatternTarget', () => {
 	const fs = createMemoryFileSystem();
@@ -32,5 +32,16 @@ describe('expandPatternTarget', () => {
 
 	it('does not expand a malformed multi-star target', () => {
 		expect(expandPatternTarget(fs, '/pkg', './dist/*/*.js')).toEqual([]);
+	});
+});
+
+describe('isWithin', () => {
+	it('rejects the root itself and parent escapes, but not names that start with two dots', () => {
+		expect(isWithin('/root', '/root/file.js')).toBe(true);
+		expect(isWithin('/root', '/root/..types.d.ts')).toBe(true);
+		expect(isWithin('/root', '/root')).toBe(false);
+		expect(isWithin('/root', '/')).toBe(false);
+		expect(isWithin('/root', '/root/../sibling/file.js')).toBe(false);
+		expect(isWithin('/root', '/root-sibling/file.js')).toBe(false);
 	});
 });
