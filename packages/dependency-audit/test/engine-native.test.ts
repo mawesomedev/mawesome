@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { basename, join, relative } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { TypeScriptEngine } from '../src/engine.ts';
 import { createNativeEngine } from '../src/engine-native.ts';
@@ -13,7 +13,10 @@ import { scanTypeSurface } from '../src/surface.ts';
 /** Writes a minimal typed package at `dir`. */
 function addPackage(dir: string): void {
 	mkdirSync(dir, { recursive: true });
-	writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'x', types: './index.d.ts' }));
+	writeFileSync(
+		join(dir, 'package.json'),
+		JSON.stringify({ name: basename(dir), types: './index.d.ts' }),
+	);
 	writeFileSync(join(dir, 'index.d.ts'), 'export {};\n');
 }
 
@@ -90,6 +93,12 @@ describe('createNativeEngine over the real filesystem', () => {
 		try {
 			const workDir = join(base, 'nested', 'work');
 			addPackage(join(base, 'node_modules', 'ambient'));
+			// Ambient packages that TypeScript would pick before the materialized `installed`.
+			addPackage(join(base, 'node_modules', '@types', 'installed'));
+			writeFileSync(
+				join(base, 'package.json'),
+				JSON.stringify({ name: 'installed', exports: { '.': { types: './none.d.ts' } } }),
+			);
 			addPackage(join(base, 'sibling'));
 			addPackage(join(workDir, 'node_modules', 'installed'));
 			symlinkSync(join(base, 'sibling'), join(workDir, 'node_modules', 'linked'), 'junction');

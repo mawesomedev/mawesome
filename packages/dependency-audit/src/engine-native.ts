@@ -2,7 +2,6 @@ import { join, resolve } from 'node:path';
 import type { ImportDeclaration, ImportTypeNode, Node } from 'typescript/ast';
 import type { FileSystemCallbacks } from 'typescript/fs';
 import type { AstGuards, TypeScriptEngine } from './engine.ts';
-import { nodeFileSystem } from './fs-node.ts';
 import type { FileSystem } from './fs.ts';
 import { isWithin } from './fsutil.ts';
 import type { TypeResolutionMode } from './types.ts';
@@ -30,14 +29,19 @@ export async function createNativeEngine(
 		import('typescript/fs'),
 	]);
 
+	/*
+	 * Resolution walks up past `workDir`, where it can find an author's ambient `node_modules`.
+	 * Hiding those paths leaves only the materialized tree; symlinks out of it keep working, since they are read through their path inside it.
+	 */
+	const isVisible = (path: string): boolean => resolve(path) === root || isWithin(root, path);
 	const callbacks: FileSystemCallbacks = {
-		fileExists: (path) => fs.isFile(path),
-		directoryExists: (path) => fs.isDirectory(path),
-		readFile: (path) => (fs.isFile(path) ? fs.readFile(path) : undefined),
+		fileExists: (path) => isVisible(path) && fs.isFile(path),
+		directoryExists: (path) => isVisible(path) && fs.isDirectory(path),
+		readFile: (path) => (isVisible(path) && fs.isFile(path) ? fs.readFile(path) : undefined),
 		getAccessibleEntries: (path) => {
 			const files: string[] = [];
 			const directories: string[] = [];
-			for (const name of fs.listDir(path)) {
+			for (const name of isVisible(path) ? fs.listDir(path) : []) {
 				const child = `${path.replace(/\/$/, '')}/${name}`;
 				if (fs.isDirectory(child)) {
 					directories.push(name);
@@ -52,11 +56,11 @@ export async function createNativeEngine(
 		writeFile: serverFS.error,
 		removeFile: serverFS.error,
 	};
-	// The compiler reads the real filesystem itself, which avoids a round trip per lookup.
 	const api = new API({
-		// Default `@types` roots are looked up from here, so it must never be the author's directory.
+		// Default `@types` roots are looked up from here.
 		cwd: root,
-		...(fs === nodeFileSystem ? {} : { fs: callbacks, useCaseSensitiveFileNames: true }),
+		fs: callbacks,
+		useCaseSensitiveFileNames: true,
 	});
 
 	const guards: AstGuards = {
@@ -117,15 +121,6 @@ export async function createNativeEngine(
 			});
 			// Never read; its path only anchors directive resolution at `workDir`.
 			const containingFile = join(root, '__dependency_audit_probe__.d.mts');
-			const roots = [root, fs.realpath(root)];
-			/*
-			 * Resolution also walks up past `workDir`, where it can hit an author's ambient `node_modules`.
-			 * `originalPath` is the path before symlinks, so a linked local dependency still counts.
-			 */
-			const isMaterialized = (found: {
-				resolvedFileName: string;
-				originalPath?: string | undefined;
-			}) => roots.some((dir) => isWithin(dir, found.originalPath || found.resolvedFileName));
 			return {
 				resolvesToDeclaration(specifier, resolutionMode) {
 					const { resolvedModule } = resolver.resolveModuleName(
@@ -134,9 +129,7 @@ export async function createNativeEngine(
 						toModuleKind(resolutionMode),
 					);
 					return (
-						resolvedModule !== undefined &&
-						DECLARATION_EXTENSIONS.has(resolvedModule.extension) &&
-						isMaterialized(resolvedModule)
+						resolvedModule !== undefined && DECLARATION_EXTENSIONS.has(resolvedModule.extension)
 					);
 				},
 				resolvesTypeReference(name, resolutionMode) {
@@ -145,10 +138,7 @@ export async function createNativeEngine(
 						containingFile,
 						toModuleKind(resolutionMode),
 					);
-					return (
-						resolvedTypeReferenceDirective !== undefined &&
-						isMaterialized(resolvedTypeReferenceDirective)
-					);
+					return resolvedTypeReferenceDirective !== undefined;
 				},
 			};
 		},
