@@ -29,7 +29,7 @@ export default defineConfig([
 		platform: 'neutral',
 		// The core imports only `node:path` (bundler-aliased to path-browserify); keep it
 		// external so neutral platform doesn't warn about an unresolved Node builtin.
-		external: [/^node:/],
+		deps: { neverBundle: [/^node:/] },
 		target: 'node20.19',
 		sourcemap: true,
 		clean: false,

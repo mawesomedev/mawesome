@@ -1,4 +1,4 @@
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { FileSystem } from './fs.ts';
 
 /** `true` if `target` is strictly inside `root` (guards against `../` escapes). */
@@ -25,11 +25,6 @@ export function publishedPredicate(
 /** Normalizes an OS-relative path to the POSIX form (`/` separators). */
 function toPosix(path: string): string {
 	return sep === '/' ? path : path.split(sep).join('/');
-}
-
-/** Immediate subdirectories of `path` (used by the TS module-resolution host). */
-export function subdirectories(fs: FileSystem, path: string): string[] {
-	return fs.listDir(path).filter((name) => fs.isDirectory(join(path, name)));
 }
 
 /**

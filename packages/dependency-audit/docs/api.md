@@ -3,9 +3,9 @@
 Two entry points:
 
 - `@mawesome/dependency-audit` — the **Node** API. `audit(target)` acquires a directory/`.tgz`/spec and runs over the real filesystem.
-- `@mawesome/dependency-audit/browser` — the **runtime-agnostic core**. `auditPackage(fs, root, options)` runs over any injected [`FileSystem`](#filesystem), with no `node:fs`/`os`/`module` and no `pacote`. The only `node:` import is `node:path` (bundlers alias it to `path-browserify`).
+- `@mawesome/dependency-audit/browser` — the **runtime-agnostic core**. `auditPackage(fs, root, options)` runs over any injected [`FileSystem`](#filesystem), with no `node:fs`/`os`/`module`, no `pacote`, and no bundled TypeScript: you supply an [`engine`](#typescriptengine). The only `node:` import is `node:path` (bundlers alias it to `path-browserify`).
 
-All types referenced below are exported from both entry points.
+Unless noted, the types referenced below are exported from both entry points.
 
 ## `audit(target, options?)`
 
@@ -49,6 +49,7 @@ fs.writeFile('/pkg/package.json', JSON.stringify({ name: 'demo', types: './index
 fs.writeFile('/pkg/index.d.ts', "export type X = import('react').FC;");
 
 const result = await auditPackage(fs, '/pkg', {
+	engine: createMyEngine, // see TypeScriptEngine below
 	workDir: '/work',
 	provider: {
 		async materialize(name, range, intoDir) {
@@ -67,6 +68,8 @@ function auditPackage(
 ): Promise<AuditResult>;
 
 interface AuditPackageOptions {
+	/** Creates the TypeScript implementation. Required by the `/browser` entry only; the Node entry always uses the native compiler. */
+	engine: TypeScriptEngineFactory;
 	/** Materializes declared deps into `workDir/node_modules` on `fs`. */
 	provider: RegistryProvider;
 	/** Where the provider materializes deps (a real temp dir on Node; any path in memory). */
@@ -104,6 +107,19 @@ interface FileSystem {
 ```
 
 `nodeFileSystem` (exported from the Node entry) implements this over `node:fs`.
+
+## `TypeScriptEngine`
+
+The port that parses files and resolves type specifiers. The Node entry implements it with TypeScript 7's native compiler, which cannot run in a browser, so `/browser` callers pass their own:
+
+```ts
+type TypeScriptEngineFactory = (
+	fs: FileSystem,
+	workDir: string,
+) => TypeScriptEngine | Promise<TypeScriptEngine>;
+```
+
+The playground's [TypeScript 6 engine](https://github.com/mawesomedev/mawesome/blob/main/apps/site/src/lib/dependency-audit/typescript-engine.ts) is a complete implementation you can copy. See [`src/engine.ts`](../src/engine.ts) for the exact interface. These types are exported from `/browser` only.
 
 ## `RegistryProvider`
 

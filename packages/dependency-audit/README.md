@@ -60,7 +60,7 @@ if (!result.ok) {
 }
 ```
 
-The core is also filesystem-agnostic: `@mawesome/dependency-audit/browser` exports `auditPackage` over an injectable `FileSystem` (no `node:fs`, no `pacote`), so you can audit an in-memory tree in the browser. The dependency artifact provider is injectable too — supply your own `RegistryProvider` to resolve against an offline mirror, a local cache, or a CDN instead of the npm registry. See the [API reference](./docs/api.md) for `auditPackage`, the `FileSystem`/`RegistryProvider` ports, and the full options.
+The core is also filesystem-agnostic: `@mawesome/dependency-audit/browser` exports `auditPackage` over an injectable `FileSystem` and TypeScript `engine` (no `node:fs`, no `pacote`, no bundled TypeScript), so you can audit an in-memory tree in the browser. The dependency artifact provider is injectable too — supply your own `RegistryProvider` to resolve against an offline mirror, a local cache, or a CDN instead of the npm registry. See the [API reference](./docs/api.md) for `auditPackage`, the `FileSystem`/`RegistryProvider` ports, and the full options.
 
 ## Why this exists
 

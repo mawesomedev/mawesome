@@ -5,6 +5,7 @@ import {
 	type RegistryProvider,
 	type WritableFileSystem,
 } from '../src/browser.ts';
+import { createNativeEngine } from '../src/engine-native.ts';
 
 describe('createMemoryFileSystem', () => {
 	it('treats root and trailing-slash directory spellings consistently', () => {
@@ -107,6 +108,7 @@ describe.skipIf(process.platform === 'win32')(
 			seedTarget(fs);
 
 			const result = await auditPackage(fs, '/pkg', {
+				engine: createNativeEngine,
 				provider: memoryProvider(fs),
 				workDir: '/work',
 				target: '@demo/pkg',

@@ -1,5 +1,5 @@
 import { dirname, join, relative, resolve, sep } from 'node:path';
-import ts from 'typescript';
+import type { AstNode, TypeScriptEngine } from './engine.ts';
 import type { FileSystem } from './fs.ts';
 import { expandPatternTarget, isWithin, publishedPredicate } from './fsutil.ts';
 import type { Manifest } from './manifest.ts';
@@ -59,6 +59,7 @@ const ACTIVE_CONDITIONS = new Set(['import', 'node', 'default']);
  * collecting every external specifier reachable on the way.
  */
 export function scanTypeSurface(
+	engine: TypeScriptEngine,
 	fs: FileSystem,
 	root: string,
 	manifest: Manifest,
@@ -71,7 +72,7 @@ export function scanTypeSurface(
 	const visited = new Set<string>();
 	const published = publishedPredicate(root, includeFiles);
 	const active = new Set([...ACTIVE_CONDITIONS, ...conditions]);
-	const queue = [...typeEntryPoints(fs, root, manifest, active, published)];
+	const queue = [...typeEntryPoints(engine.version, fs, root, manifest, active, published)];
 
 	while (queue.length > 0) {
 		const file = queue.shift();
@@ -81,7 +82,7 @@ export function scanTypeSurface(
 		visited.add(file);
 		const rel = relative(root, file);
 
-		for (const ref of specifiersIn(fs, file)) {
+		for (const ref of specifiersIn(engine, fs, file)) {
 			if (ref.kind === 'module' && isRelative(ref.specifier)) {
 				const target = resolveRelativeDts(fs, file, ref.specifier, root);
 				// Only follow into a file the package actually publishes — a consumer can't reach the rest.
@@ -178,6 +179,7 @@ function exportsDeclaresTypes(node: unknown): boolean {
 
 /** Discovers absolute paths of the declaration entry points from the manifest. */
 function typeEntryPoints(
+	tsVersion: string,
 	fs: FileSystem,
 	root: string,
 	manifest: Manifest,
@@ -206,7 +208,7 @@ function typeEntryPoints(
 	}
 
 	// No `exports`: `typesVersions` (current TS) may redirect where declarations live.
-	const tv = activeTypesVersions(manifest.typesVersions, ts.version);
+	const tv = activeTypesVersions(manifest.typesVersions, tsVersion);
 	if (tv?.catchAll) {
 		// A `"*"` catch-all governs every subpath, so the active mapping's targets are the
 		// whole reachable surface — scan exactly those (excluding sibling/older-TS dirs that
@@ -372,10 +374,11 @@ interface RawSpecifier {
 
 /** The `resolution-mode` import attribute carried by a reference, when present and valid. */
 function attributeResolutionMode(
-	attributes: ts.ImportAttributes | undefined,
+	engine: TypeScriptEngine,
+	node: AstNode,
 ): TypeResolutionMode | undefined {
-	for (const element of attributes?.elements ?? []) {
-		if (element.name.text === 'resolution-mode' && ts.isStringLiteral(element.value)) {
+	for (const element of engine.importAttributes(node)) {
+		if (element.name.text === 'resolution-mode' && engine.guards.isStringLiteral(element.value)) {
 			const value = element.value.text;
 			if (value === 'import' || value === 'require') {
 				return value;
@@ -385,40 +388,29 @@ function attributeResolutionMode(
 	return undefined;
 }
 
-/** Maps a parsed triple-slash `resolution-mode` (`ts.ResolutionMode` — absent when the directive omits it) to the port-level union. */
-function directiveResolutionMode(mode: ts.ResolutionMode): TypeResolutionMode | undefined {
-	if (mode === ts.ModuleKind.CommonJS) {
-		return 'require';
-	}
-	if (mode === ts.ModuleKind.ESNext) {
-		return 'import';
-	}
-	return undefined;
-}
-
 /** Extracts all module specifiers and type references from a declaration file. */
-function specifiersIn(fs: FileSystem, file: string): RawSpecifier[] {
+function specifiersIn(engine: TypeScriptEngine, fs: FileSystem, file: string): RawSpecifier[] {
 	const text = fs.readFile(file);
-	const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+	const { guards } = engine;
+	const source = engine.parse(file, text, 'ts');
 	const out: RawSpecifier[] = [];
-	const isModule = ts.isExternalModule(sf);
 
-	for (const directive of sf.typeReferenceDirectives) {
+	for (const directive of source.typeReferences) {
 		// `/// <reference types="x" />` — a type-only requirement (resolved as a directive).
 		out.push({
-			specifier: directive.fileName,
+			specifier: directive.name,
 			kind: 'type-reference',
 			dynamic: false,
 			inlineImport: false,
-			resolutionMode: directiveResolutionMode(directive.resolutionMode),
+			resolutionMode: directive.resolutionMode,
 		});
 	}
 
-	const visit = (node: ts.Node): void => {
+	const visit = (node: AstNode): void => {
 		if (
-			(ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+			(guards.isImportDeclaration(node) || guards.isExportDeclaration(node)) &&
 			node.moduleSpecifier !== undefined &&
-			ts.isStringLiteral(node.moduleSpecifier)
+			guards.isStringLiteral(node.moduleSpecifier)
 		) {
 			// A top-level `import`/`export … from` is author-written, not an inline import type.
 			out.push({
@@ -426,12 +418,12 @@ function specifiersIn(fs: FileSystem, file: string): RawSpecifier[] {
 				kind: 'module',
 				dynamic: false,
 				inlineImport: false,
-				resolutionMode: attributeResolutionMode(node.attributes),
+				resolutionMode: attributeResolutionMode(engine, node),
 			});
 		} else if (
-			ts.isImportEqualsDeclaration(node) &&
-			ts.isExternalModuleReference(node.moduleReference) &&
-			ts.isStringLiteral(node.moduleReference.expression)
+			guards.isImportEqualsDeclaration(node) &&
+			guards.isExternalModuleReference(node.moduleReference) &&
+			guards.isStringLiteral(node.moduleReference.expression)
 		) {
 			// `import x = require("y")` is require-shaped — tsc resolves it in CJS mode.
 			out.push({
@@ -441,32 +433,32 @@ function specifiersIn(fs: FileSystem, file: string): RawSpecifier[] {
 				inlineImport: false,
 				resolutionMode: 'require',
 			});
-		} else if (ts.isImportTypeNode(node)) {
+		} else if (guards.isImportTypeNode(node)) {
 			const arg = node.argument;
-			if (ts.isLiteralTypeNode(arg) && ts.isStringLiteral(arg.literal)) {
+			if (guards.isLiteralTypeNode(arg) && guards.isStringLiteral(arg.literal)) {
 				/* An inline `import("x").T` type — usually tsc-synthesized when a dependency's API leaks `x`'s type (the leak signal), though indistinguishable from a hand-written one. */
 				out.push({
 					specifier: arg.literal.text,
 					kind: 'module',
 					dynamic: false,
 					inlineImport: true,
-					resolutionMode: attributeResolutionMode(node.attributes),
+					resolutionMode: attributeResolutionMode(engine, node),
 				});
 			} else {
 				out.push({
-					specifier: arg.getText(sf),
+					specifier: arg.getText(),
 					kind: 'module',
 					dynamic: true,
 					inlineImport: false,
 					resolutionMode: undefined,
 				});
 			}
-		} else if (ts.isModuleDeclaration(node) && ts.isStringLiteral(node.name)) {
+		} else if (guards.isModuleDeclaration(node) && guards.isStringLiteral(node.name)) {
 			// A `declare module "x"` augmentation in an external-module file requires `x`
 			// (so its types exist to augment). Ambient script stubs and pattern names
 			// (`*.svg`) provide a module instead and are not requirements.
 			const name = node.name.text;
-			if (isModule && !name.includes('*')) {
+			if (source.isExternalModule && !name.includes('*')) {
 				out.push({
 					specifier: name,
 					kind: 'module',
@@ -476,9 +468,9 @@ function specifiersIn(fs: FileSystem, file: string): RawSpecifier[] {
 				});
 			}
 		}
-		ts.forEachChild(node, visit);
+		node.forEachChild(visit);
 	};
-	visit(sf);
+	visit(source.root);
 	return out;
 }
 

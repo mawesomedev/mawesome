@@ -9,6 +9,7 @@ import {
 	type RegistryProvider,
 	type WritableFileSystem,
 } from '../src/browser.ts';
+import { createNativeEngine } from '../src/engine-native.ts';
 import { createTtyReporter } from '../src/progress-tty.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -58,6 +59,7 @@ describe.skipIf(process.platform === 'win32')('auditPackage progress events', ()
 		const events: ProgressEvent[] = [];
 
 		await auditPackage(fs, '/pkg', {
+			engine: createNativeEngine,
 			provider: memoryProvider(fs),
 			workDir: '/work',
 			target: '@demo/pkg',
@@ -78,6 +80,7 @@ describe.skipIf(process.platform === 'win32')('auditPackage progress events', ()
 		const events: ProgressEvent[] = [];
 
 		await auditPackage(fs, '/pkg', {
+			engine: createNativeEngine,
 			provider: memoryProvider(fs),
 			workDir: '/work',
 			target: '@demo/pkg',
@@ -96,6 +99,7 @@ describe.skipIf(process.platform === 'win32')('auditPackage progress events', ()
 		seed(fs, {});
 		await expect(
 			auditPackage(fs, '/pkg', {
+				engine: createNativeEngine,
 				provider: memoryProvider(fs),
 				workDir: '/work',
 				progress: () => {
@@ -128,6 +132,7 @@ describe.skipIf(process.platform === 'win32')('auditPackage progress events', ()
 
 		await expect(
 			auditPackage(fs, '/pkg', {
+				engine: createNativeEngine,
 				provider,
 				workDir: '/work',
 				target: '@d/p',
