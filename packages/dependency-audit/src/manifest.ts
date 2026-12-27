@@ -13,6 +13,8 @@ export interface Manifest {
 	typesVersions?: unknown;
 	bin?: string | Record<string, string>;
 	exports?: unknown;
+	/** Private `#` aliases. */
+	imports?: unknown;
 	dependencies?: Record<string, string>;
 	peerDependencies?: Record<string, string>;
 	optionalDependencies?: Record<string, string>;

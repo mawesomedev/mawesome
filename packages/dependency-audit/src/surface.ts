@@ -2,7 +2,7 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import type { AstNode, TypeScriptEngine } from './engine.ts';
 import type { FileSystem } from './fs.ts';
 import { expandPatternTarget, isWithin, patternMatches, publishedPredicate } from './fsutil.ts';
-import type { Manifest } from './manifest.ts';
+import { type Manifest, readManifest } from './manifest.ts';
 import type { TypeResolutionMode, UncheckedSpecifier } from './types.ts';
 import { activeTypesVersions, satisfiesTypesVersion } from './typesversions.ts';
 
@@ -72,7 +72,9 @@ export function scanTypeSurface(
 	const visited = new Set<string>();
 	const published = publishedPredicate(root, includeFiles);
 	const active = new Set([...ACTIVE_CONDITIONS, ...conditions]);
-	const queue = [...typeEntryPoints(engine.version, fs, root, manifest, active, published)];
+	const lookup = createExportsLookup(engine.version, fs, root, active, published);
+	const resolveAlias = createAliasResolver(engine.version, fs, root, conditions, published);
+	const queue = typeEntryPoints(engine.version, fs, root, manifest, lookup, published);
 
 	while (queue.length > 0) {
 		const file = queue.shift();
@@ -89,6 +91,12 @@ export function scanTypeSurface(
 				if (target !== undefined && !visited.has(target) && published(target)) {
 					queue.push(target);
 				}
+				continue;
+			}
+			// The package's own files behind a `#` alias are reachable even when `exports` hides them.
+			const aliased = resolveAlias(ref.specifier, file, ref.resolutionMode);
+			if (aliased !== undefined) {
+				queue.push(aliased);
 				continue;
 			}
 			if (ref.dynamic) {
@@ -198,16 +206,12 @@ function typeEntryPoints(
 	fs: FileSystem,
 	root: string,
 	manifest: Manifest,
-	active: ReadonlySet<string>,
+	lookup: ExportsLookup,
 	published: (abs: string) => boolean,
 ): string[] {
 	const found = new Set<string>();
-	const publishedFile = (path: string | undefined): string | undefined => {
-		const abs = path === undefined ? undefined : resolve(root, path);
-		return abs !== undefined && fs.isFile(abs) && published(abs) ? abs : undefined;
-	};
 	const addTarget = (target: string | undefined): void => {
-		const abs = target === undefined ? undefined : publishedFile(toDeclarationPath(target));
+		const abs = target === undefined ? undefined : lookup.publishedFile(toDeclarationPath(target));
 		if (abs !== undefined) {
 			found.add(abs);
 		}
@@ -217,22 +221,7 @@ function typeEntryPoints(
 		// `exports` encapsulates the package: only its (profile-selected) targets are the
 		// surface. Legacy `types`/`typings` and `typesVersions` are ignored when `exports`
 		// is present (TS does extension substitution from the JS target instead).
-		return exportsDeclarations(manifest.exports, {
-			isActive: (key) =>
-				isTypesCondition(key) ? matchesTypesCondition(key, tsVersion) : active.has(key),
-			resolveTarget: (target) => {
-				const declaration = publishedFile(toDeclarationPath(target));
-				if (declaration !== undefined) {
-					return declaration;
-				}
-				const hasSource = toSourcePaths(target).some((path) => publishedFile(path) !== undefined);
-				return hasSource ? null : undefined;
-			},
-			matchesOf: (pattern) =>
-				[pattern, toDeclarationPath(pattern)].flatMap((path) =>
-					path === undefined ? [] : patternMatches(fs, root, path),
-				),
-		});
+		return exportsDeclarations(manifest.exports, lookup);
 	}
 
 	// No `exports`: `typesVersions` (current TS) may redirect where declarations live.
@@ -268,11 +257,61 @@ type Selection = string | null | undefined;
 
 /** How `exports` conditions and targets are evaluated for the v1 profile. */
 interface ExportsLookup {
+	/** The absolute path of a published package file, if there is one at `path`. */
+	publishedFile(path: string | undefined): string | undefined;
 	isActive(condition: string): boolean;
 	/** Finds the declaration file behind a target; `null` when TypeScript source is there instead. */
 	resolveTarget(target: string): Selection;
 	/** Lists what `*` stands for in each package file that a pattern target can lead to. */
 	matchesOf(pattern: string): string[];
+}
+
+/** Stands for `*` in a subpath that no package file, and no more specific key, corresponds to. */
+const UNMATCHED_SUBPATH = '\u{10FFFD}';
+
+/** `true` when Node and TypeScript accept a target: `./`-prefixed, and never leaving the package. */
+function isValidExportsTarget(target: string): boolean {
+	return (
+		target.startsWith('./') &&
+		!target
+			.slice(2)
+			.split(/[\\/]/)
+			.some((segment) => segment === '..' || segment === '.' || segment === 'node_modules')
+	);
+}
+
+/** Evaluates `exports` and `imports` maps against the files the package publishes. */
+function createExportsLookup(
+	tsVersion: string,
+	fs: FileSystem,
+	root: string,
+	active: ReadonlySet<string>,
+	published: (abs: string) => boolean,
+): ExportsLookup {
+	const publishedFile = (path: string | undefined): string | undefined => {
+		const abs = path === undefined ? undefined : resolve(root, path);
+		return abs !== undefined && fs.isFile(abs) && published(abs) ? abs : undefined;
+	};
+	return {
+		publishedFile,
+		isActive: (key) =>
+			isTypesCondition(key) ? matchesTypesCondition(key, tsVersion) : active.has(key),
+		resolveTarget: (target) => {
+			if (!isValidExportsTarget(target)) {
+				return undefined;
+			}
+			const declaration = publishedFile(toDeclarationPath(target));
+			if (declaration !== undefined) {
+				return declaration;
+			}
+			const hasSource = toSourcePaths(target).some((path) => publishedFile(path) !== undefined);
+			return hasSource ? null : undefined;
+		},
+		matchesOf: (pattern) =>
+			[pattern, toDeclarationPath(pattern)].flatMap((path) =>
+				path === undefined ? [] : patternMatches(fs, root, path),
+			),
+	};
 }
 
 /** Lists the declaration files an `exports` field exposes. */
@@ -296,6 +335,8 @@ function exportsDeclarations(exportsField: unknown, lookup: ExportsLookup): stri
 		}
 		// Each concrete subpath selects its own condition, since a target may exist for only some of them.
 		const matches = new Set(activeTargets(node, lookup).flatMap((path) => lookup.matchesOf(path)));
+		// A target without `*` serves every subpath, including those that match no file.
+		matches.add(UNMATCHED_SUBPATH);
 		for (const match of matches) {
 			if (ownerOf(key.replace('*', () => match)) === key) {
 				add(node, match);
@@ -305,7 +346,94 @@ function exportsDeclarations(exportsField: unknown, lookup: ExportsLookup): stri
 	return [...found];
 }
 
-/** Builds a lookup for the one `exports` key that governs a subpath: an exact key, else the most specific pattern. */
+/** An alias that resolves, but not to a declaration file of this package. */
+const NOTHING_TO_SCAN = '';
+
+/** Resolves a `#` alias used in `file` to one of the package's own declaration files, if it leads to one. */
+type AliasResolver = (
+	specifier: string,
+	file: string,
+	mode: TypeResolutionMode | undefined,
+) => string | undefined;
+
+function createAliasResolver(
+	tsVersion: string,
+	fs: FileSystem,
+	root: string,
+	conditions: readonly string[],
+	published: (abs: string) => boolean,
+): AliasResolver {
+	return (specifier, file, mode) => {
+		if (!specifier.startsWith('#')) {
+			return undefined;
+		}
+		const scope = nearestPackageDir(fs, root, dirname(file));
+		const { imports } = readManifest(fs, scope);
+		if (imports === null || typeof imports !== 'object') {
+			return undefined;
+		}
+		const aliases = imports as Record<string, unknown>;
+		const ownerOf = subpathOwner(Object.keys(aliases));
+		const active = new Set([...ACTIVE_CONDITIONS, ...conditions]);
+		if (mode === 'require') {
+			active.delete('import');
+			active.add('require');
+		}
+		const files = createExportsLookup(tsVersion, fs, scope, active, published);
+		const visiting = new Set<string>();
+		const select = (alias: string): Selection => {
+			const key = ownerOf(alias);
+			if (key === undefined || visiting.has(alias)) {
+				return undefined;
+			}
+			visiting.add(alias);
+			const selected = selectDeclaration(aliases[key], lookup, patternMatch(key, alias));
+			visiting.delete(alias);
+			return selected;
+		};
+		const lookup: ExportsLookup = {
+			...files,
+			resolveTarget: (target) => {
+				if (target.startsWith('#')) {
+					// Unlike a direct `null`, one at the end of a chain lets the search continue.
+					return select(target) ?? undefined;
+				}
+				// Another package ends the search, and so does an untyped file: unlike `exports`, there is no second pass.
+				if (!/^\.{0,2}\//.test(target)) {
+					return NOTHING_TO_SCAN;
+				}
+				if (!isValidExportsTarget(target)) {
+					return undefined;
+				}
+				const selected = files.resolveTarget(target);
+				// TypeScript accepts `.js` and `.jsx` for each other.
+				const swapped = target.replace(/\.js(x?)$/, (_, x: string) => (x ? '.js' : '.jsx'));
+				const isUntyped = [target, swapped].some((path) => files.publishedFile(path) !== undefined);
+				return selected ?? (selected === null || isUntyped ? NOTHING_TO_SCAN : undefined);
+			},
+		};
+		return select(specifier) || undefined;
+	};
+}
+
+/** The closest directory at or above `dir`, up to `root`, that has its own `package.json`. */
+function nearestPackageDir(fs: FileSystem, root: string, dir: string): string {
+	let current = dir;
+	while (isWithin(root, current) && !fs.isFile(join(current, 'package.json'))) {
+		current = dirname(current);
+	}
+	return isWithin(root, current) ? current : root;
+}
+
+/** The text that `*` stands for when `key` governs `subpath`; `undefined` for an exact key. */
+function patternMatch(key: string, subpath: string): string | undefined {
+	const [prefix = '', suffix] = key.split('*');
+	return suffix === undefined
+		? undefined
+		: subpath.slice(prefix.length, subpath.length - suffix.length);
+}
+
+/** Builds a lookup for the one `exports` or `imports` key that governs a subpath: an exact key, else the most specific pattern. */
 function subpathOwner(keys: readonly string[]): (subpath: string) => string | undefined {
 	const exact = new Set(keys.filter((key) => !key.includes('*')));
 	const patterns = keys
@@ -428,8 +556,8 @@ function toDeclarationPath(target: string): string | undefined {
 	if (target.endsWith('.cjs')) {
 		return `${target.slice(0, -'.cjs'.length)}.d.cts`;
 	}
-	if (target.endsWith('.js')) {
-		return `${target.slice(0, -'.js'.length)}.d.ts`;
+	if (/\.jsx?$/.test(target)) {
+		return target.replace(/\.jsx?$/, '.d.ts');
 	}
 	return undefined;
 }

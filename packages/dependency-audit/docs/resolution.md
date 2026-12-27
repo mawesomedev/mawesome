@@ -25,11 +25,11 @@ Local linking is what makes the tool work in a monorepo without publishing or re
 
 Resolution activates a **condition set**, mirroring how a real consumer resolves `exports`. The defaults:
 
-| Surface / profile   | Default active conditions                                 |
-| ------------------- | --------------------------------------------------------- |
-| Type surface        | `types`, `import`, `node`, `default` (`types` wins first) |
-| Runtime — `import`  | `import`, `node`, `default`                               |
-| Runtime — `require` | `require`, `node`, `default`                              |
+| Surface / profile   | Default active conditions                                |
+| ------------------- | -------------------------------------------------------- |
+| Type surface        | `types`, `import`, `node`, `default` (in manifest order) |
+| Runtime — `import`  | `import`, `node`, `default`                              |
+| Runtime — `require` | `require`, `node`, `default`                             |
 
 Both runtime profiles are audited, because a dual package can expose different specifiers under `import` vs `require`; a finding reachable under only one profile is still reported.
 

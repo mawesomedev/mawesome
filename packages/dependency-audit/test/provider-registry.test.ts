@@ -24,7 +24,7 @@ const manifestMock = vi.mocked(pacote.manifest);
 const extractMock = vi.mocked(extractTarball);
 
 /** A pacote manifest stub with just the fields `manifestDeclaresTypes`/version checks read. */
-const fakeManifest = (over: { version: string; types?: string }) =>
+const fakeManifest = (over: { version: string; types?: string; exports?: unknown }) =>
 	over as unknown as Awaited<ReturnType<typeof pacote.manifest>>;
 
 // packument's resolved value is never inspected (only that it resolves), so a bare object stands in.
@@ -157,6 +157,15 @@ describe('createPacoteProvider — latestTypedVersion probe', () => {
 		expect(
 			await createPacoteProvider().latestTypedVersion?.('untyped-pkg', '1.0.0'),
 		).toBeUndefined();
+	});
+
+	it('ignores types that only target another TypeScript version', async () => {
+		const typedFor = (range: string) =>
+			fakeManifest({ version: '2.0.0', exports: { '.': { [`types@${range}`]: './index.d.ts' } } });
+		manifestMock.mockResolvedValueOnce(typedFor('<7')).mockResolvedValueOnce(typedFor('>=7'));
+		const provider = createPacoteProvider();
+		expect(await provider.latestTypedVersion?.('old-typed-pkg', '1.0.0')).toBeUndefined();
+		expect(await provider.latestTypedVersion?.('new-typed-pkg', '1.0.0')).toBe('2.0.0');
 	});
 
 	it('returns undefined when the latest version equals the resolved one (no newer release)', async () => {

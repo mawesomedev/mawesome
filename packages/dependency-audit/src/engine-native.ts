@@ -79,30 +79,41 @@ export async function createNativeEngine(
 		importAttributes: (node) =>
 			(node as ImportDeclaration | ImportTypeNode).attributes?.attributes ?? [],
 		createTypeResolver(conditions) {
-			const resolver = session.request((api) =>
-				api.createModuleResolver({
-					moduleResolution: ModuleResolutionKind.NodeNext,
-					module: ModuleKind.NodeNext,
-					target: ScriptTarget.ESNext,
-					// The default is relative to the compiler's working directory, which audits share.
-					typeRoots: [join(root, 'node_modules', '@types')],
-					// Activate extra `exports` conditions (e.g. `browser`) on top of NodeNext's defaults.
-					...(conditions.length > 0 ? { customConditions: [...conditions] } : {}),
-				}),
-			);
-			session.onDispose(() => resolver.dispose());
+			const createResolver = (typeRoots?: string[]) => {
+				const resolver = session.request((api) =>
+					api.createModuleResolver({
+						moduleResolution: ModuleResolutionKind.NodeNext,
+						module: ModuleKind.NodeNext,
+						target: ScriptTarget.ESNext,
+						...(typeRoots === undefined ? {} : { typeRoots }),
+						// Activate extra `exports` conditions (e.g. `browser`) on top of NodeNext's defaults.
+						...(conditions.length > 0 ? { customConditions: [...conditions] } : {}),
+					}),
+				);
+				session.onDispose(() => resolver.dispose());
+				return resolver;
+			};
+			const moduleResolver = createResolver();
+			/*
+			 * Directives need explicit roots, whose default is relative to the compiler's shared working directory.
+			 * Modules must not get them, since they would then find `@types` packages that `exports` hides.
+			 */
+			let directiveResolver: ReturnType<typeof createResolver> | undefined;
 			// Never read; its path only anchors directive resolution at `workDir`.
 			const containingFile = join(root, '__dependency_audit_probe__.d.mts');
 			return {
 				resolvesToDeclaration(specifier, resolutionMode) {
 					const { resolvedModule } = session.request(() =>
-						resolver.resolveModuleName(specifier, root, toModuleKind(resolutionMode)),
+						moduleResolver.resolveModuleName(specifier, root, toModuleKind(resolutionMode)),
 					);
 					return (
 						resolvedModule !== undefined && DECLARATION_EXTENSIONS.has(resolvedModule.extension)
 					);
 				},
 				resolvesTypeReference(name, resolutionMode) {
+					const resolver = (directiveResolver ??= createResolver([
+						join(root, 'node_modules', '@types'),
+					]));
 					const { resolvedTypeReferenceDirective } = session.request(() =>
 						resolver.resolveTypeReferenceDirective(
 							name,

@@ -28,27 +28,32 @@ function toPosix(path: string): string {
 }
 
 /**
- * Lists what `*` stands for in each package file matching a one-`*` target (e.g. `./dist/*.js`).
- * `*` matches any run of characters including `/` (Node semantics).
+ * Lists what `*` stands for in each package file matching a pattern target (e.g. `./dist/*.js`).
+ * `*` matches any run of characters including `/`, and every `*` in a target stands for the same text (Node semantics).
  */
 export function patternMatches(fs: FileSystem, root: string, target: string): string[] {
-	const star = target.indexOf('*');
-	// Node allows exactly one `*` in a pattern target, so a malformed one matches nothing.
-	if (star === -1 || target.indexOf('*', star + 1) !== -1) {
+	const [prefix = '', ...rest] = target.replace(/^\.\//, '').split('*');
+	if (rest.length === 0) {
 		return [];
 	}
-	const prefix = target.slice(0, star).replace(/^\.\//, '');
-	const suffix = target.slice(star + 1);
+	const suffix = rest.at(-1) ?? '';
 	const out: string[] = [];
 	for (const rel of fs.readdirRecursive(root)) {
 		const posix = rel.split(sep).join('/');
+		// All the text that is not fixed is shared equally between the `*`s.
+		const fixed = prefix.length + rest.join('').length;
+		const length = (posix.length - fixed) / rest.length;
 		if (
+			length > 0 &&
+			Number.isInteger(length) &&
 			!posix.split('/').includes('node_modules') &&
-			posix.length > prefix.length + suffix.length &&
 			posix.startsWith(prefix) &&
 			posix.endsWith(suffix)
 		) {
-			out.push(posix.slice(prefix.length, posix.length - suffix.length));
+			const match = posix.slice(prefix.length, prefix.length + length);
+			if (posix === [prefix, ...rest].join(match)) {
+				out.push(match);
+			}
 		}
 	}
 	return out;
@@ -63,6 +68,6 @@ export function expandPatternTarget(fs: FileSystem, root: string, target: string
 		return [target];
 	}
 	return patternMatches(fs, root, target).map(
-		(match) => `./${target.replace(/^\.\//, '').replace('*', () => match)}`,
+		(match) => `./${target.replace(/^\.\//, '').replaceAll('*', () => match)}`,
 	);
 }

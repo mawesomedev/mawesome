@@ -30,8 +30,10 @@ describe('expandPatternTarget', () => {
 		expect(expandPatternTarget(fs, '/pkg', './dist/a.js')).toEqual(['./dist/a.js']);
 	});
 
-	it('does not expand a malformed multi-star target', () => {
-		expect(expandPatternTarget(fs, '/pkg', './dist/*/*.js')).toEqual([]);
+	it('gives every `*` in a target the same text', () => {
+		fs.writeFile('/pkg/same/a/a.js', '');
+		fs.writeFile('/pkg/same/a/b.js', '');
+		expect(expandPatternTarget(fs, '/pkg', './same/*/*.js')).toEqual(['./same/a/a.js']);
 	});
 });
 

@@ -175,6 +175,11 @@ describe('exports conditions', () => {
 		{ node: { default: index, types: other } },
 		[{ types: './missing.d.ts' }, { default: index, types: other }],
 		{ default: './untyped.js' },
+		{ import: './index.jsx', default: './new.js' },
+		// Invalid targets are skipped, even when the file exists.
+		{ types: '../outside.d.ts', default: index },
+		{ types: './sub/../other.d.ts', default: index },
+		{ types: 'other.d.ts', default: index },
 	];
 
 	const FILES = ['index.js', 'untyped.js', 'index.d.ts', 'other.d.ts', 'new.d.ts'];
@@ -184,6 +189,8 @@ describe('exports conditions', () => {
 		'dist/a.d.ts',
 		'types/b.d.ts',
 		'types/x/a.d.ts',
+		'same/a/a.d.ts',
+		'same/a/b.d.ts',
 	];
 	const WILDCARDS: unknown[] = [
 		// `a` and `b` each have a declaration file behind only one of the conditions.
@@ -193,6 +200,11 @@ describe('exports conditions', () => {
 		{ './*': './dist/*.js', './a': null },
 		{ './*': './types/*.d.ts', './x/*': null },
 		{ './*': './types/*.d.ts', './x/*': './dist/*.js' },
+		// A target without `*` serves every subpath that nothing else does.
+		{ './*': './types/b.d.ts' },
+		{ './*': './types/b.d.ts', './_*': null },
+		{ './*': { types: './types/x/*.d.ts', default: './types/b.d.ts' } },
+		{ './*': './same/*/*.d.ts' },
 	];
 
 	it('select the declaration file TypeScript itself selects', async () => {
@@ -215,13 +227,113 @@ describe('exports conditions', () => {
 		await expectSameSelection(sourceFirst, ['index.js', 'index.ts', 'other.d.ts'], ['']);
 	});
 
+	it.skipIf(process.platform === 'win32')(
+		'follow a `#` alias into files that `exports` hides',
+		async () => {
+			const fs = createMemoryFileSystem();
+			const manifest = {
+				name: 'p',
+				exports: { '.': './index.js', './types/*': './types/*', './types/internal/*': null },
+				imports: {
+					'#types/*': './types/*.d.ts',
+					// TypeScript itself crashes on a cycle, so this only checks that the scan ends.
+					'#one': ['#one', { types: './one.d.ts' }],
+					'#dep': 'dep',
+				},
+			};
+			fs.writeFile('/pkg/package.json', JSON.stringify(manifest));
+			fs.writeFile(
+				'/pkg/index.d.ts',
+				'import "#types/internal/a"; import "#one"; import "#dep";\n',
+			);
+			fs.writeFile('/pkg/types/internal/a.d.ts', 'import "ghost";\n');
+			fs.writeFile('/pkg/types/internal/unused.d.ts', 'import "unused";\n');
+			fs.writeFile('/pkg/one.d.ts', 'import "one-dep";\n');
+			engine = await createNativeEngine(fs, '/work');
+			const scan = scanTypeSurface(engine, fs, '/pkg', readManifest(fs, '/pkg'));
+			expect(scan.externals.map(({ specifier }) => specifier)).toEqual([
+				'#dep',
+				'ghost',
+				'one-dep',
+			]);
+		},
+	);
+
+	it('resolve `#` aliases as TypeScript does', async () => {
+		const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'imports-aliases-')));
+		const api = new API({ cwd: dir });
+		const imports = {
+			'#chain': '#direct',
+			'#direct': './internal/a.js',
+			'#untyped': { node: './untyped.js', default: './internal/a.js' },
+			'#mode': { import: './internal/a.js', require: './internal/b.js' },
+			'#dir/*': './internal/*.d.ts',
+			'#hidden': null,
+		};
+		const files = {
+			'package.json': { name: 'p', exports: { './entry': './entry.d.ts' }, imports },
+			'nested/package.json': { imports: { '#direct': './own.d.ts' } },
+		};
+		try {
+			engine = await createNativeEngine(nodeFileSystem, dir);
+			const resolver = api.createModuleResolver({
+				moduleResolution: ModuleResolutionKind.NodeNext,
+				module: ModuleKind.NodeNext,
+			});
+			mkdirSync(join(dir, 'internal'));
+			mkdirSync(join(dir, 'nested'));
+			for (const [file, manifest] of Object.entries(files)) {
+				writeFileSync(join(dir, file), JSON.stringify(manifest));
+			}
+			for (const file of ['untyped.js', 'internal/a.d.ts', 'internal/b.d.ts', 'nested/own.d.ts']) {
+				writeFileSync(join(dir, file), 'export {};\n');
+			}
+			const uses = [...Object.keys(imports), '#dir/a', '#dir/none'].flatMap((alias) =>
+				(['import', 'require'] as const).map((mode) => ({ alias, mode, from: '' })),
+			);
+			for (const { alias, mode, from } of [
+				...uses,
+				{ alias: '#direct', mode: 'import', from: 'nested' },
+			]) {
+				const entry = join(from, 'entry.d.ts');
+				const target = from === '' ? './entry.d.ts' : `./${from}/entry.d.ts`;
+				const manifest = { ...files['package.json'], exports: { './entry': target } };
+				writeFileSync(join(dir, 'package.json'), JSON.stringify(manifest));
+				writeFileSync(
+					join(dir, entry),
+					`import type {} from '${alias}' with { 'resolution-mode': '${mode}' };\n`,
+				);
+				const { resolvedModule } = resolver.resolveModuleName(
+					alias,
+					join(dir, from),
+					mode === 'require' ? ModuleKind.CommonJS : ModuleKind.ESNext,
+				);
+				const file = resolvedModule?.resolvedFileName ?? '';
+				const scan = scanTypeSurface(
+					engine,
+					nodeFileSystem,
+					dir,
+					readManifest(nodeFileSystem, dir),
+				);
+				expect(scan.files, `${alias} (${mode}) in ${entry}`).toEqual([
+					entry,
+					...(file.endsWith('.d.ts') ? [relative(dir, file)] : []),
+				]);
+			}
+		} finally {
+			api.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	/** Compares the scanned files with what TypeScript resolves for `subpaths` of each `exports` map. */
 	async function expectSameSelection(
 		exportsMaps: readonly unknown[],
 		files: readonly string[],
 		subpaths: readonly string[],
 	): Promise<void> {
-		const dir = realpathSync(mkdtempSync(join(tmpdir(), 'exports-conditions-')));
+		// The native form also expands Windows short names (`RUNNER~1`), as TypeScript does.
+		const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'exports-conditions-')));
 		const api = new API({ cwd: dir });
 		try {
 			engine = await createNativeEngine(nodeFileSystem, dir);
@@ -236,6 +348,7 @@ describe('exports conditions', () => {
 					mkdirSync(dirname(join(root, file)), { recursive: true });
 					writeFileSync(join(root, file), 'export {};\n');
 				}
+				writeFileSync(join(root, '..', 'outside.d.ts'), 'export {};\n');
 				writeFileSync(join(root, 'package.json'), JSON.stringify({ name, exports }));
 				const expected = subpaths
 					.map((subpath) => resolver.resolveModuleName(name + subpath, dir, ModuleKind.ESNext))
@@ -244,7 +357,9 @@ describe('exports conditions', () => {
 					.map((file) => relative(root, file));
 				const manifest = readManifest(nodeFileSystem, root);
 				const scan = scanTypeSurface(engine, nodeFileSystem, root, manifest);
-				expect(scan.files.toSorted(), JSON.stringify(exports)).toEqual(expected.toSorted());
+				expect(scan.files.toSorted(), JSON.stringify(exports)).toEqual(
+					[...new Set(expected)].toSorted(),
+				);
 			}
 		} finally {
 			api.close();
@@ -332,7 +447,10 @@ describe.skipIf(process.platform === 'win32')('createNativeEngine sharing one co
 		);
 		fs.writeFile(`${root}/index.d.ts`, 'export {};\n');
 		engine = await createNativeEngine(fs, '/work');
-		expect(engine.createTypeResolver([]).resolvesTypeReference('foo')).toBe(true);
+		const resolver = engine.createTypeResolver([]);
+		expect(resolver.resolvesTypeReference('foo')).toBe(true);
+		// An import does respect `exports`.
+		expect(resolver.resolvesToDeclaration('foo')).toBe(false);
 	});
 
 	it('supports a filesystem that runs its own lookup', async () => {

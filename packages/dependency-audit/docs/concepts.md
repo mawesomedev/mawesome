@@ -32,7 +32,7 @@ A specifier that fails the invariant becomes a [finding](./findings.md). A surfa
 
 Entry points are discovered from the manifest, in priority order:
 
-1. If `exports` is present, it **encapsulates** the package: only the type targets selected by the active conditions (`types` first, then the ESM profile) are entry points. Legacy `types`/`typings` and `typesVersions` are ignored when `exports` is present (TypeScript does `.js`→`.d.ts` extension substitution from the JS target).
+1. If `exports` is present, it **encapsulates** the package: only the type targets selected by the active conditions (`types` and the ESM profile, in the order the manifest lists them) are entry points. Legacy `types`/`typings` and `typesVersions` are ignored when `exports` is present (TypeScript does `.js`→`.d.ts` extension substitution from the JS target).
 2. If there is no `exports` but a `typesVersions` `"*"` catch-all, its mapped targets are the surface.
 3. Otherwise, every `.d.ts` in the tarball is deep-importable, so the surface is all of them, plus `types`/`typings`/`module`/`main` substitution and any `typesVersions` targets.
 
