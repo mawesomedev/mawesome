@@ -148,9 +148,16 @@ function latestVersionWithOwnTypes(
 	if (cached !== undefined) {
 		return cached;
 	}
-	const result = pacote
-		.manifest(`${name}@latest`, { ...(where !== undefined ? { where } : {}), fullMetadata: true })
-		.then((m) => (manifestDeclaresTypes(m as unknown as Manifest) ? m.version : undefined))
+	const result = Promise.all([
+		import('typescript'),
+		pacote.manifest(`${name}@latest`, {
+			...(where !== undefined ? { where } : {}),
+			fullMetadata: true,
+		}),
+	])
+		.then(([{ version }, m]) =>
+			manifestDeclaresTypes(m as unknown as Manifest, version) ? m.version : undefined,
+		)
 		.catch(() => {
 			typedVersionCache.delete(key);
 			return undefined;

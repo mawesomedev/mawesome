@@ -13,7 +13,7 @@
 	"type": "module",
 	"scripts": {
 		"build": "tsdown",
-		"typecheck": "tsgo",
+		"typecheck": "tsc",
 		"test": "vitest run",
 		"readme": "node scripts/generate-readme.ts",
 		"lint:workflow": "node scripts/lint-workflow-template.ts"
@@ -26,9 +26,9 @@
 		"@mawesome/testing": "workspace:*",
 		"@mawesome/tsconfig": "workspace:*",
 		"@types/node": "^26.4.1",
-		"@typescript/native-preview": "7.0.0-dev.20260527.2",
 		"rollup-plugin-license": "^3.7.1",
-		"tsdown": "^0.23.0",
+		"tsdown": "^0.23.12",
+		"typescript": "^7.1.2",
 		"vitest": "^5.0.0"
 	},
 	"mirror": {

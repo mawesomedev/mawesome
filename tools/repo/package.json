@@ -2,7 +2,7 @@
 	"name": "@mawesome/repo",
 	"version": "0.0.0",
 	"private": true,
-	"description": "Repo-level dev tooling (oxlint, oxfmt, syncpack, tsgo) and their configs for the mawesome monorepo",
+	"description": "Repo-level dev tooling (oxlint, oxfmt, syncpack, tsc) and their configs for the mawesome monorepo",
 	"license": "MIT",
 	"author": "Manzoor Ahmad Wani",
 	"type": "module",
@@ -14,15 +14,15 @@
 		"lint": "cd ../.. && oxlint --config tools/repo/oxlint.config.ts --ignore-path .oxlintignore .",
 		"lint:fix": "cd ../.. && oxlint --fix --config tools/repo/oxlint.config.ts --ignore-path .oxlintignore .",
 		"test": "vitest run",
-		"typecheck": "tsgo"
+		"typecheck": "tsc"
 	},
 	"devDependencies": {
 		"@mawesome/tsconfig": "workspace:*",
 		"@types/node": "^26.4.1",
-		"@typescript/native-preview": "7.0.0-dev.20260527.2",
 		"oxfmt": "^0.66.0",
 		"oxlint": "^1.81.0",
 		"syncpack": "^15.3.3",
+		"typescript": "^7.1.2",
 		"vitest": "^5.0.0"
 	}
 }

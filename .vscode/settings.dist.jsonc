@@ -38,6 +38,6 @@
 		"**/pnpm-lock.yaml": true,
 	},
 
-	// Type-check with tsgo — install the "TypeScript (Native Preview)" extension.
+	// Type-check with Native TypeScript — install the "TypeScript (Native Preview)" extension.
 	"js/ts.experimental.useTsgo": true,
 }

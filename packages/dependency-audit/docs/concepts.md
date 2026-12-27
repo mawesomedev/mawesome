@@ -32,7 +32,7 @@ A specifier that fails the invariant becomes a [finding](./findings.md). A surfa
 
 Entry points are discovered from the manifest, in priority order:
 
-1. If `exports` is present, it **encapsulates** the package: only the type targets selected by the active conditions (`types` first, then the ESM profile) are entry points. Legacy `types`/`typings` and `typesVersions` are ignored when `exports` is present (TypeScript does `.js`→`.d.ts` extension substitution from the JS target).
+1. If `exports` is present, it **encapsulates** the package: only the type targets selected by the active conditions (`types` and the ESM profile, in the order the manifest lists them) are entry points. Legacy `types`/`typings` and `typesVersions` are ignored when `exports` is present (TypeScript does `.js`→`.d.ts` extension substitution from the JS target).
 2. If there is no `exports` but a `typesVersions` `"*"` catch-all, its mapped targets are the surface.
 3. Otherwise, every `.d.ts` in the tarball is deep-importable, so the surface is all of them, plus `types`/`typings`/`module`/`main` substitution and any `typesVersions` targets.
 
@@ -57,7 +57,7 @@ The point of the tool is to resolve against the package's **declared** dependenc
 
 Then each specifier is resolved against that tree:
 
-- **type** specifiers go through the bundled `typescript` (`ts.resolveModuleName` / `ts.resolveTypeReferenceDirective`) under NodeNext, so `@types/*` fallback works exactly as a consumer's checker would;
+- **type** specifiers go through TypeScript 7's own module resolver under NodeNext, so `@types/*` fallback works exactly as a consumer's checker would;
 - **runtime** specifiers go through the dependency's own `exports`/`main` for the matching call form, with lenient extension/index probing on the legacy (no-`exports`) fallback (see [Resolution model](./resolution.md)).
 
 Node builtins (`node:fs`, `fs`, …) need no declaration at run time; on the type surface they imply `@types/node`.

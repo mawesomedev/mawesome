@@ -7,8 +7,8 @@
  * declared dependencies the same way, so resolution runs against the *declared* ranges — never an
  * author's ambient `node_modules`. No server, no install.
  *
- * The core pulls in TypeScript (for the `.d.ts` surface), so it is imported dynamically: the heavy
- * chunk only loads when an audit actually runs.
+ * TypeScript (see ./typescript-engine.ts) is imported dynamically: the heavy chunk only loads when
+ * an audit actually runs.
  */
 import { parseTar } from 'nanotar';
 import type {
@@ -280,12 +280,14 @@ export async function runAudit(input: string, signal?: AbortSignal): Promise<Aud
 	const version = await resolveVersion(name, range, signal);
 	if (!version) throw new Error(`No published version of "${name}" matches "${range}".`);
 
-	const { auditPackage, createMemoryFileSystem } =
-		await import('@mawesome/dependency-audit/browser');
+	const [{ auditPackage, createMemoryFileSystem }, { createTypeScript6Engine }] = await Promise.all(
+		[import('@mawesome/dependency-audit/browser'), import('./typescript-engine.ts')],
+	);
 	const fs = createMemoryFileSystem();
 	await extractInto(fs, name, version, '/pkg', signal);
 
 	const result = await auditPackage(fs, '/pkg', {
+		engine: createTypeScript6Engine,
 		workDir: '/work',
 		provider: createCdnProvider(fs, signal),
 		target: `${name}@${version}`,

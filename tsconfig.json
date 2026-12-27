@@ -1,5 +1,5 @@
 {
-	"//": "Editor convenience base. Type-checking runs per-workspace via `tsgo` (pnpm -r typecheck).",
+	"//": "Editor convenience base. Type-checking runs per-workspace via `tsc` (pnpm -r typecheck).",
 	"extends": "./tools/tsconfig/base.json",
 	"compilerOptions": {
 		"noEmit": true

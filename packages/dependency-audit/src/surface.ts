@@ -1,10 +1,10 @@
 import { dirname, join, relative, resolve, sep } from 'node:path';
-import ts from 'typescript';
+import type { AstNode, TypeScriptEngine } from './engine.ts';
 import type { FileSystem } from './fs.ts';
-import { expandPatternTarget, isWithin, publishedPredicate } from './fsutil.ts';
-import type { Manifest } from './manifest.ts';
+import { expandPatternTarget, isWithin, patternMatches, publishedPredicate } from './fsutil.ts';
+import { type Manifest, readManifest } from './manifest.ts';
 import type { TypeResolutionMode, UncheckedSpecifier } from './types.ts';
-import { activeTypesVersions } from './typesversions.ts';
+import { activeTypesVersions, satisfiesTypesVersion } from './typesversions.ts';
 
 /** How an external requirement was expressed — affects how it is resolved. */
 export type SpecifierKind = 'module' | 'type-reference';
@@ -47,7 +47,7 @@ export interface SurfaceScan {
 const DTS_RE = /\.d\.[mc]?ts$/;
 
 /**
- * The active conditions for the v1 type surface (NodeNext / ESM, `types` first).
+ * The active conditions for the v1 type surface (NodeNext / ESM), besides `types`.
  * `require`, `browser`, `development`, `production` are intentionally excluded —
  * the entry surface is profile-driven, never the union of all branches.
  */
@@ -59,6 +59,7 @@ const ACTIVE_CONDITIONS = new Set(['import', 'node', 'default']);
  * collecting every external specifier reachable on the way.
  */
 export function scanTypeSurface(
+	engine: TypeScriptEngine,
 	fs: FileSystem,
 	root: string,
 	manifest: Manifest,
@@ -71,7 +72,9 @@ export function scanTypeSurface(
 	const visited = new Set<string>();
 	const published = publishedPredicate(root, includeFiles);
 	const active = new Set([...ACTIVE_CONDITIONS, ...conditions]);
-	const queue = [...typeEntryPoints(fs, root, manifest, active, published)];
+	const lookup = createExportsLookup(engine.version, fs, root, active, published);
+	const resolveAlias = createAliasResolver(engine.version, fs, root, conditions, published);
+	const queue = typeEntryPoints(engine.version, fs, root, manifest, lookup, published);
 
 	while (queue.length > 0) {
 		const file = queue.shift();
@@ -81,13 +84,19 @@ export function scanTypeSurface(
 		visited.add(file);
 		const rel = relative(root, file);
 
-		for (const ref of specifiersIn(fs, file)) {
+		for (const ref of specifiersIn(engine, fs, file)) {
 			if (ref.kind === 'module' && isRelative(ref.specifier)) {
 				const target = resolveRelativeDts(fs, file, ref.specifier, root);
 				// Only follow into a file the package actually publishes — a consumer can't reach the rest.
 				if (target !== undefined && !visited.has(target) && published(target)) {
 					queue.push(target);
 				}
+				continue;
+			}
+			// The package's own files behind a `#` alias are reachable even when `exports` hides them.
+			const aliased = resolveAlias(ref.specifier, file, ref.resolutionMode);
+			if (aliased !== undefined) {
+				queue.push(aliased);
 				continue;
 			}
 			if (ref.dynamic) {
@@ -113,13 +122,14 @@ export function scanTypeSurface(
 		}
 	}
 
-	const coverage = typeCoverage(fs, root, manifest, visited.size > 0, published);
+	const coverage = typeCoverage(engine.version, fs, root, manifest, visited.size > 0, published);
 	const externals = [...externalsByKey.values()];
 	return { files: [...visited].map((f) => relative(root, f)), externals, unchecked, coverage };
 }
 
 /** Classifies why a type surface was empty, so "clean" is never confused with "nothing to audit". */
 function typeCoverage(
+	tsVersion: string,
 	fs: FileSystem,
 	root: string,
 	manifest: Manifest,
@@ -132,7 +142,7 @@ function typeCoverage(
 	// TS skips `types`/`typings` when `exports` exists, so a built legacy entry is hidden, not missing.
 	if (
 		manifest.exports !== undefined &&
-		!exportsDeclaresTypes(manifest.exports) &&
+		!exportsDeclaresTypes(manifest.exports, tsVersion) &&
 		[manifest.types, manifest.typings].some(
 			(target) => legacyDeclarationPath(fs, root, target, published) !== undefined,
 		)
@@ -140,7 +150,7 @@ function typeCoverage(
 		return 'ignored-by-exports';
 	}
 	// A declared types entry that did not resolve means the build output is absent.
-	if (manifestDeclaresTypes(manifest)) {
+	if (manifestDeclaresTypes(manifest, tsVersion)) {
 		return 'not-built';
 	}
 	// Published declarations exist on disk but nothing in the manifest exposes them.
@@ -150,48 +160,60 @@ function typeCoverage(
 	return 'none';
 }
 
-/** `true` when the manifest explicitly declares type declarations (field or `types` condition). */
-export function manifestDeclaresTypes(manifest: Manifest): boolean {
+/** `true` when the manifest explicitly declares type declarations, for `tsVersion` if given (field or `types` condition). */
+export function manifestDeclaresTypes(manifest: Manifest, tsVersion?: string): boolean {
 	if (manifest.types !== undefined || manifest.typings !== undefined) {
 		return true;
 	}
 	if (manifest.typesVersions !== undefined) {
 		return true;
 	}
-	return manifest.exports !== undefined && exportsDeclaresTypes(manifest.exports);
+	return manifest.exports !== undefined && exportsDeclaresTypes(manifest.exports, tsVersion);
 }
 
 /** `true` if any conditional `exports` branch carries a `types` condition. */
-function exportsDeclaresTypes(node: unknown): boolean {
+function exportsDeclaresTypes(node: unknown, tsVersion?: string): boolean {
 	if (node === null || typeof node !== 'object') {
 		return false;
 	}
 	if (Array.isArray(node)) {
-		return node.some(exportsDeclaresTypes);
+		return node.some((item) => exportsDeclaresTypes(item, tsVersion));
 	}
-	const record = node as Record<string, unknown>;
-	if ('types' in record) {
-		return true;
-	}
-	return Object.values(record).some(exportsDeclaresTypes);
+	return Object.entries(node).some(([key, value]) =>
+		isTypesCondition(key)
+			? tsVersion === undefined || matchesTypesCondition(key, tsVersion)
+			: exportsDeclaresTypes(value, tsVersion),
+	);
+}
+
+const VERSIONED_TYPES_PREFIX = 'types@';
+
+/** `true` for `types` and for its version-specific form, e.g. `types@>=7`. */
+function isTypesCondition(key: string): boolean {
+	return key === 'types' || key.startsWith(VERSIONED_TYPES_PREFIX);
+}
+
+/** `true` when a types condition applies to the running TypeScript version. */
+function matchesTypesCondition(key: string, tsVersion: string): boolean {
+	return (
+		key === 'types' || satisfiesTypesVersion(tsVersion, key.slice(VERSIONED_TYPES_PREFIX.length))
+	);
 }
 
 /** Discovers absolute paths of the declaration entry points from the manifest. */
 function typeEntryPoints(
+	tsVersion: string,
 	fs: FileSystem,
 	root: string,
 	manifest: Manifest,
-	active: ReadonlySet<string>,
+	lookup: ExportsLookup,
 	published: (abs: string) => boolean,
 ): string[] {
 	const found = new Set<string>();
 	const addTarget = (target: string | undefined): void => {
-		const dts = target === undefined ? undefined : toDeclarationPath(target);
-		if (dts !== undefined) {
-			const abs = resolve(root, dts);
-			if (fs.isFile(abs) && published(abs)) {
-				found.add(abs);
-			}
+		const abs = target === undefined ? undefined : lookup.publishedFile(toDeclarationPath(target));
+		if (abs !== undefined) {
+			found.add(abs);
 		}
 	};
 
@@ -199,14 +221,11 @@ function typeEntryPoints(
 		// `exports` encapsulates the package: only its (profile-selected) targets are the
 		// surface. Legacy `types`/`typings` and `typesVersions` are ignored when `exports`
 		// is present (TS does extension substitution from the JS target instead).
-		for (const target of exportsTypeTargets(manifest.exports, active)) {
-			expandPatternTarget(fs, root, target).forEach(addTarget);
-		}
-		return [...found];
+		return exportsDeclarations(manifest.exports, lookup);
 	}
 
 	// No `exports`: `typesVersions` (current TS) may redirect where declarations live.
-	const tv = activeTypesVersions(manifest.typesVersions, ts.version);
+	const tv = activeTypesVersions(manifest.typesVersions, tsVersion);
 	if (tv?.catchAll) {
 		// A `"*"` catch-all governs every subpath, so the active mapping's targets are the
 		// whole reachable surface — scan exactly those (excluding sibling/older-TS dirs that
@@ -233,21 +252,220 @@ function typeEntryPoints(
 	return [...found];
 }
 
-/** Selects the type-surface target(s) from an `exports` field for the v1 profile. */
-function exportsTypeTargets(exportsField: unknown, active: ReadonlySet<string>): string[] {
-	if (isSubpathMap(exportsField)) {
-		const targets: string[] = [];
-		for (const value of Object.values(exportsField)) {
-			// Pattern subpath keys (`./*`) are included; their target is expanded later.
-			const target = selectConditionTarget(value, active);
-			if (target !== undefined) {
-				targets.push(target);
+/** A declaration file, `null` when the search ends without one, or `undefined` to keep searching. */
+type Selection = string | null | undefined;
+
+/** How `exports` conditions and targets are evaluated for the v1 profile. */
+interface ExportsLookup {
+	/** The absolute path of a published package file, if there is one at `path`. */
+	publishedFile(path: string | undefined): string | undefined;
+	isActive(condition: string): boolean;
+	/** Finds the declaration file behind a target; `null` when TypeScript source is there instead. */
+	resolveTarget(target: string): Selection;
+	/** Lists what `*` stands for in each package file that a pattern target can lead to. */
+	matchesOf(pattern: string): string[];
+}
+
+/** Stands for `*` in a subpath that no package file, and no more specific key, corresponds to. */
+const UNMATCHED_SUBPATH = '\u{10FFFD}';
+
+/** `true` when Node and TypeScript accept a target: `./`-prefixed, and never leaving the package. */
+function isValidExportsTarget(target: string): boolean {
+	return (
+		target.startsWith('./') &&
+		!target
+			.slice(2)
+			.split(/[\\/]/)
+			.some((segment) => segment === '..' || segment === '.' || segment === 'node_modules')
+	);
+}
+
+/** Evaluates `exports` and `imports` maps against the files the package publishes. */
+function createExportsLookup(
+	tsVersion: string,
+	fs: FileSystem,
+	root: string,
+	active: ReadonlySet<string>,
+	published: (abs: string) => boolean,
+): ExportsLookup {
+	const publishedFile = (path: string | undefined): string | undefined => {
+		const abs = path === undefined ? undefined : resolve(root, path);
+		return abs !== undefined && fs.isFile(abs) && published(abs) ? abs : undefined;
+	};
+	return {
+		publishedFile,
+		isActive: (key) =>
+			isTypesCondition(key) ? matchesTypesCondition(key, tsVersion) : active.has(key),
+		resolveTarget: (target) => {
+			if (!isValidExportsTarget(target)) {
+				return undefined;
+			}
+			const declaration = publishedFile(toDeclarationPath(target));
+			if (declaration !== undefined) {
+				return declaration;
+			}
+			const hasSource = toSourcePaths(target).some((path) => publishedFile(path) !== undefined);
+			return hasSource ? null : undefined;
+		},
+		matchesOf: (pattern) =>
+			[pattern, toDeclarationPath(pattern)].flatMap((path) =>
+				path === undefined ? [] : patternMatches(fs, root, path),
+			),
+	};
+}
+
+/** Lists the declaration files an `exports` field exposes. */
+function exportsDeclarations(exportsField: unknown, lookup: ExportsLookup): string[] {
+	const found = new Set<string>();
+	const add = (node: unknown, match?: string): void => {
+		const selected = selectDeclaration(node, lookup, match);
+		if (typeof selected === 'string') {
+			found.add(selected);
+		}
+	};
+	if (!isSubpathMap(exportsField)) {
+		add(exportsField);
+		return [...found];
+	}
+	const ownerOf = subpathOwner(Object.keys(exportsField));
+	for (const [key, node] of Object.entries(exportsField)) {
+		if (!key.includes('*')) {
+			add(node);
+			continue;
+		}
+		// Each concrete subpath selects its own condition, since a target may exist for only some of them.
+		const matches = new Set(activeTargets(node, lookup).flatMap((path) => lookup.matchesOf(path)));
+		// A target without `*` serves every subpath, including those that match no file.
+		matches.add(UNMATCHED_SUBPATH);
+		for (const match of matches) {
+			if (ownerOf(key.replace('*', () => match)) === key) {
+				add(node, match);
 			}
 		}
-		return targets;
 	}
-	const target = selectConditionTarget(exportsField, active);
-	return target === undefined ? [] : [target];
+	return [...found];
+}
+
+/** An alias that resolves, but not to a declaration file of this package. */
+const NOTHING_TO_SCAN = '';
+
+/** Resolves a `#` alias used in `file` to one of the package's own declaration files, if it leads to one. */
+type AliasResolver = (
+	specifier: string,
+	file: string,
+	mode: TypeResolutionMode | undefined,
+) => string | undefined;
+
+function createAliasResolver(
+	tsVersion: string,
+	fs: FileSystem,
+	root: string,
+	conditions: readonly string[],
+	published: (abs: string) => boolean,
+): AliasResolver {
+	return (specifier, file, mode) => {
+		if (!specifier.startsWith('#')) {
+			return undefined;
+		}
+		const scope = nearestPackageDir(fs, root, dirname(file));
+		const { imports } = readManifest(fs, scope);
+		if (imports === null || typeof imports !== 'object') {
+			return undefined;
+		}
+		const aliases = imports as Record<string, unknown>;
+		const ownerOf = subpathOwner(Object.keys(aliases));
+		const active = new Set([...ACTIVE_CONDITIONS, ...conditions]);
+		if (mode === 'require') {
+			active.delete('import');
+			active.add('require');
+		}
+		const files = createExportsLookup(tsVersion, fs, scope, active, published);
+		const visiting = new Set<string>();
+		const select = (alias: string): Selection => {
+			const key = ownerOf(alias);
+			if (key === undefined || visiting.has(alias)) {
+				return undefined;
+			}
+			visiting.add(alias);
+			const selected = selectDeclaration(aliases[key], lookup, patternMatch(key, alias));
+			visiting.delete(alias);
+			return selected;
+		};
+		const lookup: ExportsLookup = {
+			...files,
+			resolveTarget: (target) => {
+				if (target.startsWith('#')) {
+					// Unlike a direct `null`, one at the end of a chain lets the search continue.
+					return select(target) ?? undefined;
+				}
+				// Another package ends the search, and so does an untyped file: unlike `exports`, there is no second pass.
+				if (!/^\.{0,2}\//.test(target)) {
+					return NOTHING_TO_SCAN;
+				}
+				if (!isValidExportsTarget(target)) {
+					return undefined;
+				}
+				const selected = files.resolveTarget(target);
+				// TypeScript accepts `.js` and `.jsx` for each other.
+				const swapped = target.replace(/\.js(x?)$/, (_, x: string) => (x ? '.js' : '.jsx'));
+				const isUntyped = [target, swapped].some((path) => files.publishedFile(path) !== undefined);
+				return selected ?? (selected === null || isUntyped ? NOTHING_TO_SCAN : undefined);
+			},
+		};
+		return select(specifier) || undefined;
+	};
+}
+
+/** The closest directory at or above `dir`, up to `root`, that has its own `package.json`. */
+function nearestPackageDir(fs: FileSystem, root: string, dir: string): string {
+	let current = dir;
+	while (isWithin(root, current) && !fs.isFile(join(current, 'package.json'))) {
+		current = dirname(current);
+	}
+	return isWithin(root, current) ? current : root;
+}
+
+/** The text that `*` stands for when `key` governs `subpath`; `undefined` for an exact key. */
+function patternMatch(key: string, subpath: string): string | undefined {
+	const [prefix = '', suffix] = key.split('*');
+	return suffix === undefined
+		? undefined
+		: subpath.slice(prefix.length, subpath.length - suffix.length);
+}
+
+/** Builds a lookup for the one `exports` or `imports` key that governs a subpath: an exact key, else the most specific pattern. */
+function subpathOwner(keys: readonly string[]): (subpath: string) => string | undefined {
+	const exact = new Set(keys.filter((key) => !key.includes('*')));
+	const patterns = keys
+		.filter((key) => key.split('*').length === 2)
+		.toSorted((a, b) => b.indexOf('*') - a.indexOf('*') || b.length - a.length)
+		.map((key) => ({ key, prefix: key.split('*')[0] ?? '', suffix: key.split('*')[1] ?? '' }));
+	return (subpath) =>
+		exact.has(subpath)
+			? subpath
+			: patterns.find(
+					({ key, prefix, suffix }) =>
+						subpath.length >= key.length && subpath.startsWith(prefix) && subpath.endsWith(suffix),
+				)?.key;
+}
+
+/** Lists every target reachable through the active conditions. */
+function activeTargets(node: unknown, lookup: ExportsLookup): string[] {
+	return typeof node === 'string'
+		? [node]
+		: activeBranches(node, lookup).flatMap((branch) => activeTargets(branch, lookup));
+}
+
+/** The values to try in order: array items, or those behind the active conditions. */
+function activeBranches(node: unknown, lookup: ExportsLookup): unknown[] {
+	if (Array.isArray(node)) {
+		return node;
+	}
+	return node === null || typeof node !== 'object'
+		? []
+		: Object.entries(node)
+				.filter(([condition]) => lookup.isActive(condition))
+				.map(([, value]) => value);
 }
 
 /** `true` when an `exports` value maps subpaths (`"."`, `"./x"`) rather than conditions. */
@@ -260,35 +478,22 @@ function isSubpathMap(node: unknown): node is Record<string, unknown> {
 	);
 }
 
-/** Resolves a conditional `exports` value to one target, `types` first then ESM order. */
-function selectConditionTarget(node: unknown, active: ReadonlySet<string>): string | undefined {
+/**
+ * Resolves a conditional `exports` value the way TypeScript does, with `*` standing for `match`.
+ * The first active condition in manifest order wins, unless nothing is found behind it.
+ * An explicit `null` hides the subpath and ends the search.
+ */
+function selectDeclaration(node: unknown, lookup: ExportsLookup, match?: string): Selection {
+	if (node === null) {
+		return null;
+	}
 	if (typeof node === 'string') {
-		return node;
+		return lookup.resolveTarget(match === undefined ? node : node.replaceAll('*', () => match));
 	}
-	if (Array.isArray(node)) {
-		for (const item of node) {
-			const target = selectConditionTarget(item, active);
-			if (target !== undefined) {
-				return target;
-			}
-		}
-		return undefined;
-	}
-	if (node !== null && typeof node === 'object') {
-		const record = node as Record<string, unknown>;
-		if ('types' in record) {
-			const target = selectConditionTarget(record['types'], active);
-			if (target !== undefined) {
-				return target;
-			}
-		}
-		for (const [key, value] of Object.entries(record)) {
-			if (!key.startsWith('.') && key !== 'types' && active.has(key)) {
-				const target = selectConditionTarget(value, active);
-				if (target !== undefined) {
-					return target;
-				}
-			}
+	for (const branch of activeBranches(node, lookup)) {
+		const selected = selectDeclaration(branch, lookup, match);
+		if (selected !== undefined) {
+			return selected;
 		}
 	}
 	return undefined;
@@ -351,10 +556,25 @@ function toDeclarationPath(target: string): string | undefined {
 	if (target.endsWith('.cjs')) {
 		return `${target.slice(0, -'.cjs'.length)}.d.cts`;
 	}
-	if (target.endsWith('.js')) {
-		return `${target.slice(0, -'.js'.length)}.d.ts`;
+	if (/\.jsx?$/.test(target)) {
+		return target.replace(/\.jsx?$/, '.d.ts');
 	}
 	return undefined;
+}
+
+/** Lists the TypeScript source files that TypeScript would pick for a target. */
+function toSourcePaths(target: string): string[] {
+	if (DTS_RE.test(target)) {
+		return [];
+	}
+	if (/\.(?:[mc]?ts|tsx)$/.test(target)) {
+		return [target];
+	}
+	const [, stem, kind] = /^(.*)\.([mc]?)jsx?$/.exec(target) ?? [];
+	if (stem === undefined) {
+		return [];
+	}
+	return kind ? [`${stem}.${kind}ts`] : [`${stem}.ts`, `${stem}.tsx`];
 }
 
 interface RawSpecifier {
@@ -372,10 +592,11 @@ interface RawSpecifier {
 
 /** The `resolution-mode` import attribute carried by a reference, when present and valid. */
 function attributeResolutionMode(
-	attributes: ts.ImportAttributes | undefined,
+	engine: TypeScriptEngine,
+	node: AstNode,
 ): TypeResolutionMode | undefined {
-	for (const element of attributes?.elements ?? []) {
-		if (element.name.text === 'resolution-mode' && ts.isStringLiteral(element.value)) {
+	for (const element of engine.importAttributes(node)) {
+		if (element.name.text === 'resolution-mode' && engine.guards.isStringLiteral(element.value)) {
 			const value = element.value.text;
 			if (value === 'import' || value === 'require') {
 				return value;
@@ -385,40 +606,29 @@ function attributeResolutionMode(
 	return undefined;
 }
 
-/** Maps a parsed triple-slash `resolution-mode` (`ts.ResolutionMode` — absent when the directive omits it) to the port-level union. */
-function directiveResolutionMode(mode: ts.ResolutionMode): TypeResolutionMode | undefined {
-	if (mode === ts.ModuleKind.CommonJS) {
-		return 'require';
-	}
-	if (mode === ts.ModuleKind.ESNext) {
-		return 'import';
-	}
-	return undefined;
-}
-
 /** Extracts all module specifiers and type references from a declaration file. */
-function specifiersIn(fs: FileSystem, file: string): RawSpecifier[] {
+function specifiersIn(engine: TypeScriptEngine, fs: FileSystem, file: string): RawSpecifier[] {
 	const text = fs.readFile(file);
-	const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+	const { guards } = engine;
+	const source = engine.parse(file, text, 'ts');
 	const out: RawSpecifier[] = [];
-	const isModule = ts.isExternalModule(sf);
 
-	for (const directive of sf.typeReferenceDirectives) {
+	for (const directive of source.typeReferences) {
 		// `/// <reference types="x" />` — a type-only requirement (resolved as a directive).
 		out.push({
-			specifier: directive.fileName,
+			specifier: directive.name,
 			kind: 'type-reference',
 			dynamic: false,
 			inlineImport: false,
-			resolutionMode: directiveResolutionMode(directive.resolutionMode),
+			resolutionMode: directive.resolutionMode,
 		});
 	}
 
-	const visit = (node: ts.Node): void => {
+	const visit = (node: AstNode): void => {
 		if (
-			(ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+			(guards.isImportDeclaration(node) || guards.isExportDeclaration(node)) &&
 			node.moduleSpecifier !== undefined &&
-			ts.isStringLiteral(node.moduleSpecifier)
+			guards.isStringLiteral(node.moduleSpecifier)
 		) {
 			// A top-level `import`/`export … from` is author-written, not an inline import type.
 			out.push({
@@ -426,12 +636,12 @@ function specifiersIn(fs: FileSystem, file: string): RawSpecifier[] {
 				kind: 'module',
 				dynamic: false,
 				inlineImport: false,
-				resolutionMode: attributeResolutionMode(node.attributes),
+				resolutionMode: attributeResolutionMode(engine, node),
 			});
 		} else if (
-			ts.isImportEqualsDeclaration(node) &&
-			ts.isExternalModuleReference(node.moduleReference) &&
-			ts.isStringLiteral(node.moduleReference.expression)
+			guards.isImportEqualsDeclaration(node) &&
+			guards.isExternalModuleReference(node.moduleReference) &&
+			guards.isStringLiteral(node.moduleReference.expression)
 		) {
 			// `import x = require("y")` is require-shaped — tsc resolves it in CJS mode.
 			out.push({
@@ -441,32 +651,32 @@ function specifiersIn(fs: FileSystem, file: string): RawSpecifier[] {
 				inlineImport: false,
 				resolutionMode: 'require',
 			});
-		} else if (ts.isImportTypeNode(node)) {
+		} else if (guards.isImportTypeNode(node)) {
 			const arg = node.argument;
-			if (ts.isLiteralTypeNode(arg) && ts.isStringLiteral(arg.literal)) {
+			if (guards.isLiteralTypeNode(arg) && guards.isStringLiteral(arg.literal)) {
 				/* An inline `import("x").T` type — usually tsc-synthesized when a dependency's API leaks `x`'s type (the leak signal), though indistinguishable from a hand-written one. */
 				out.push({
 					specifier: arg.literal.text,
 					kind: 'module',
 					dynamic: false,
 					inlineImport: true,
-					resolutionMode: attributeResolutionMode(node.attributes),
+					resolutionMode: attributeResolutionMode(engine, node),
 				});
 			} else {
 				out.push({
-					specifier: arg.getText(sf),
+					specifier: arg.getText(),
 					kind: 'module',
 					dynamic: true,
 					inlineImport: false,
 					resolutionMode: undefined,
 				});
 			}
-		} else if (ts.isModuleDeclaration(node) && ts.isStringLiteral(node.name)) {
+		} else if (guards.isModuleDeclaration(node) && guards.isStringLiteral(node.name)) {
 			// A `declare module "x"` augmentation in an external-module file requires `x`
 			// (so its types exist to augment). Ambient script stubs and pattern names
 			// (`*.svg`) provide a module instead and are not requirements.
 			const name = node.name.text;
-			if (isModule && !name.includes('*')) {
+			if (source.isExternalModule && !name.includes('*')) {
 				out.push({
 					specifier: name,
 					kind: 'module',
@@ -476,9 +686,9 @@ function specifiersIn(fs: FileSystem, file: string): RawSpecifier[] {
 				});
 			}
 		}
-		ts.forEachChild(node, visit);
+		node.forEachChild(visit);
 	};
-	visit(sf);
+	visit(source.root);
 	return out;
 }
 

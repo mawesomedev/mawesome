@@ -3,7 +3,7 @@ import { builtinModules } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { acquire } from './acquire.ts';
-import { auditPackage } from './audit-core.ts';
+import { auditPackage } from './audit-package.ts';
 import { nodeFileSystem } from './fs-node.ts';
 import { computePackSet } from './pack-set.ts';
 import { emit } from './progress.ts';

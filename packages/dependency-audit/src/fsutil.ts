@@ -1,10 +1,10 @@
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { FileSystem } from './fs.ts';
 
 /** `true` if `target` is strictly inside `root` (guards against `../` escapes). */
 export function isWithin(root: string, target: string): boolean {
 	const rel = relative(resolve(root), resolve(target));
-	return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+	return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
 /**
@@ -27,39 +27,47 @@ function toPosix(path: string): string {
 	return sep === '/' ? path : path.split(sep).join('/');
 }
 
-/** Immediate subdirectories of `path` (used by the TS module-resolution host). */
-export function subdirectories(fs: FileSystem, path: string): string[] {
-	return fs.listDir(path).filter((name) => fs.isDirectory(join(path, name)));
-}
-
 /**
- * Expands an `exports` subpath-pattern target (one `*`, e.g. `./dist/*.js`) into the
- * concrete `./`-prefixed file targets in the package that match it; `*` matches any run of
- * characters including `/` (Node semantics). A target without `*` is returned unchanged.
+ * Lists what `*` stands for in each package file matching a pattern target (e.g. `./dist/*.js`).
+ * `*` matches any run of characters including `/`, and every `*` in a target stands for the same text (Node semantics).
  */
-export function expandPatternTarget(fs: FileSystem, root: string, target: string): string[] {
-	const star = target.indexOf('*');
-	if (star === -1) {
-		return [target];
-	}
-	// Node allows exactly one `*` in a pattern target; a malformed multi-star target
-	// can't be faithfully expanded, so it contributes no entry points.
-	if (target.indexOf('*', star + 1) !== -1) {
+export function patternMatches(fs: FileSystem, root: string, target: string): string[] {
+	const [prefix = '', ...rest] = target.replace(/^\.\//, '').split('*');
+	if (rest.length === 0) {
 		return [];
 	}
-	const prefix = target.slice(0, star).replace(/^\.\//, '');
-	const suffix = target.slice(star + 1);
+	const suffix = rest.at(-1) ?? '';
 	const out: string[] = [];
 	for (const rel of fs.readdirRecursive(root)) {
 		const posix = rel.split(sep).join('/');
+		// All the text that is not fixed is shared equally between the `*`s.
+		const fixed = prefix.length + rest.join('').length;
+		const length = (posix.length - fixed) / rest.length;
 		if (
+			length > 0 &&
+			Number.isInteger(length) &&
 			!posix.split('/').includes('node_modules') &&
-			posix.length > prefix.length + suffix.length &&
 			posix.startsWith(prefix) &&
 			posix.endsWith(suffix)
 		) {
-			out.push(`./${posix}`);
+			const match = posix.slice(prefix.length, prefix.length + length);
+			if (posix === [prefix, ...rest].join(match)) {
+				out.push(match);
+			}
 		}
 	}
 	return out;
+}
+
+/**
+ * Expands a subpath-pattern target into the concrete `./`-prefixed file targets that match it.
+ * A target without `*` is returned unchanged.
+ */
+export function expandPatternTarget(fs: FileSystem, root: string, target: string): string[] {
+	if (!target.includes('*')) {
+		return [target];
+	}
+	return patternMatches(fs, root, target).map(
+		(match) => `./${target.replace(/^\.\//, '').replaceAll('*', () => match)}`,
+	);
 }

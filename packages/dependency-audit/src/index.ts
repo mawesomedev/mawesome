@@ -4,11 +4,12 @@
  *
  * This is the Node entry: `audit(target)` acquires a directory or `.tgz` and runs over
  * the real filesystem. The runtime-agnostic core (`auditPackage`, `createMemoryFileSystem`)
- * is re-exported here and also available from `@mawesome/dependency-audit/browser`.
+ * is re-exported here, and `@mawesome/dependency-audit/browser` exposes it without a built-in TypeScript.
  */
 export { SkippedTargetError } from './acquire.ts';
 export { audit } from './audit.ts';
-export { auditPackage, type AuditPackageOptions } from './audit-core.ts';
+export type { AuditPackageOptions } from './audit-core.ts';
+export { auditPackage } from './audit-package.ts';
 export { DEFAULT_EXTRACT_LIMITS, ExtractLimitError } from './extract.ts';
 export { createMemoryFileSystem, type FileSystem, type WritableFileSystem } from './fs.ts';
 export { nodeFileSystem } from './fs-node.ts';

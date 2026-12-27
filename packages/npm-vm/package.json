@@ -60,7 +60,7 @@
 	"scripts": {
 		"build": "tsdown",
 		"dev": "tsdown --watch",
-		"typecheck": "tsgo",
+		"typecheck": "tsc",
 		"test": "vitest run",
 		"check:exports": "attw --pack . --profile node16 && publint --strict"
 	},
@@ -77,9 +77,9 @@
 		"@mawesome/tsconfig": "workspace:*",
 		"@types/node": "^26.4.1",
 		"@types/semver": "^7.8.0",
-		"@typescript/native-preview": "7.0.0-dev.20260527.2",
 		"publint": "^0.3.24",
-		"tsdown": "^0.23.0",
+		"tsdown": "^0.23.12",
+		"typescript": "^7.1.2",
 		"vitest": "^5.0.0"
 	},
 	"engines": {

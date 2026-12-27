@@ -1,11 +1,12 @@
 import { join } from 'node:path';
 import { mapLimit } from './concurrency.ts';
+import type { TypeScriptEngine, TypeScriptEngineFactory } from './engine.ts';
 import type { FileSystem } from './fs.ts';
 import { partitionIgnored } from './ignore.ts';
 import { declaredDependencies, readManifest } from './manifest.ts';
 import { emit, type ProgressReporter } from './progress.ts';
 import { createNormalizer, type Normalizer, typesPackageFor } from './normalize.ts';
-import { createTypeResolver, materializeDeps } from './resolve.ts';
+import { materializeDeps } from './resolve.ts';
 import { createRuntimeResolver } from './runtime-resolve.ts';
 import { type CallForm, scanRuntimeSurface } from './runtime-surface.ts';
 import { scanTypeSurface, type TypeCoverage } from './surface.ts';
@@ -22,7 +23,7 @@ import type {
 	UnresolvedReason,
 } from './types.ts';
 
-/** Options for {@link auditPackage}. */
+/** Options for `auditPackage`. */
 export interface AuditPackageOptions {
 	/** Materializes declared deps into `workDir/node_modules`. */
 	provider: RegistryProvider;
@@ -63,7 +64,22 @@ interface Seen {
  * the browser. The Node entry (`audit`) wraps this with acquisition + a temp dir; a
  * browser host wraps it with an in-memory filesystem and a fetch-based provider.
  */
-export async function auditPackage(
+export async function auditWithEngine(
+	createEngine: TypeScriptEngineFactory,
+	fs: FileSystem,
+	root: string,
+	options: AuditPackageOptions,
+): Promise<AuditResult> {
+	const engine = await createEngine(fs, options.workDir);
+	try {
+		return await runAudit(engine, fs, root, options);
+	} finally {
+		engine.dispose?.();
+	}
+}
+
+async function runAudit(
+	engine: TypeScriptEngine,
 	fs: FileSystem,
 	root: string,
 	options: AuditPackageOptions,
@@ -86,7 +102,7 @@ export async function auditPackage(
 		resolved.filter((dep) => dep.version !== undefined).map((dep) => dep.name),
 	);
 	const conditions = options.conditions ?? [];
-	const typeResolver = createTypeResolver(fs, workDir, conditions);
+	const typeResolver = engine.createTypeResolver(conditions);
 	const runtimeResolver = createRuntimeResolver(fs, workDir, conditions);
 	const normalizeSpecifier = createNormalizer(options.builtins);
 
@@ -97,7 +113,7 @@ export async function auditPackage(
 	const isSelf = (name: string): boolean => manifest.name !== undefined && name === manifest.name;
 
 	emit(progress, { type: 'scan:start', target, surface: 'types' });
-	const typeSurface = scanTypeSurface(fs, root, manifest, conditions, options.includeFiles);
+	const typeSurface = scanTypeSurface(engine, fs, root, manifest, conditions, options.includeFiles);
 	unchecked.push(...typeSurface.unchecked);
 	const notices = typeCoverageNotices(typeSurface.coverage);
 	for (const external of typeSurface.externals) {
@@ -127,7 +143,14 @@ export async function auditPackage(
 	}
 
 	emit(progress, { type: 'scan:start', target, surface: 'runtime' });
-	const runtimeSurface = scanRuntimeSurface(fs, root, manifest, conditions, options.includeFiles);
+	const runtimeSurface = scanRuntimeSurface(
+		engine,
+		fs,
+		root,
+		manifest,
+		conditions,
+		options.includeFiles,
+	);
 	unchecked.push(...runtimeSurface.unchecked);
 	for (const external of runtimeSurface.externals) {
 		const normalized = normalizeSpecifier(external.specifier);
@@ -170,6 +193,7 @@ export async function auditPackage(
 
 	// Attribute leaked types: an undeclared type also exposed by a declared dependency's own API.
 	attributeTypeLeaks(
+		engine,
 		fs,
 		workDir,
 		conditions,
@@ -411,6 +435,7 @@ function typedVersionSuggestion(packageName: string, version: string, specifier:
  * mislabeled a leak.
  */
 function attributeTypeLeaks(
+	engine: TypeScriptEngine,
 	fs: FileSystem,
 	workDir: string,
 	conditions: readonly string[],
@@ -446,8 +471,13 @@ function attributeTypeLeaks(
 			continue;
 		}
 		// Intersect the dep's own externals with the leaked set as we scan — no nested per-spec loop.
-		for (const external of scanTypeSurface(fs, depRoot, readManifest(fs, depRoot), conditions)
-			.externals) {
+		for (const external of scanTypeSurface(
+			engine,
+			fs,
+			depRoot,
+			readManifest(fs, depRoot),
+			conditions,
+		).externals) {
 			const name = normalizeSpecifier(external.specifier)?.packageName;
 			if (name !== undefined && leaked.has(name)) {
 				(producersOf.get(name) ?? producersOf.set(name, new Set()).get(name)!).add(depName);

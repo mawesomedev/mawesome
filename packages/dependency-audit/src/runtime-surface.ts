@@ -1,5 +1,5 @@
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
-import ts from 'typescript';
+import type { AstGuards, AstNode, TypeScriptEngine } from './engine.ts';
 import type { FileSystem } from './fs.ts';
 import { expandPatternTarget, isWithin, publishedPredicate } from './fsutil.ts';
 import type { Manifest } from './manifest.ts';
@@ -35,6 +35,7 @@ const REQUIRE_CONDITIONS = ['require', 'node', 'default'];
  * JS files, collecting every external specifier with its call form.
  */
 export function scanRuntimeSurface(
+	engine: TypeScriptEngine,
 	fs: FileSystem,
 	root: string,
 	manifest: Manifest,
@@ -57,7 +58,7 @@ export function scanRuntimeSurface(
 		visited.add(file);
 		const rel = relative(root, file);
 
-		for (const ref of specifiersInJs(fs, file, isEsmFile(file, rootIsModule))) {
+		for (const ref of specifiersInJs(engine, fs, file, isEsmFile(file, rootIsModule))) {
 			if (isRelative(ref.specifier)) {
 				const target = resolveRelativeJs(fs, file, ref.specifier, root);
 				// Only follow into a file the package actually publishes — a consumer can't reach the rest.
@@ -234,35 +235,41 @@ function isEsmFile(file: string, rootIsModule: boolean): boolean {
  * Static `import`/`export … from` is collected in any context: it is a syntax error in CJS, so its presence is unambiguous evidence of ESM (e.g. an esbuild ESM bundle written as `.js` in a typeless package).
  * Such a file is then treated as ESM throughout, so `require(...)` is only collected in genuine CJS context and a local identifier named `require` does not manufacture a false specifier.
  */
-function specifiersInJs(fs: FileSystem, file: string, isEsm: boolean): RawSpecifier[] {
+function specifiersInJs(
+	engine: TypeScriptEngine,
+	fs: FileSystem,
+	file: string,
+	isEsm: boolean,
+): RawSpecifier[] {
 	const text = fs.readFile(file);
-	const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-	const treatAsEsm = isEsm || ts.isExternalModule(sf);
+	const { guards } = engine;
+	const source = engine.parse(file, text, 'js');
+	const treatAsEsm = isEsm || source.isExternalModule;
 	const out: RawSpecifier[] = [];
 
-	const visit = (node: ts.Node): void => {
+	const visit = (node: AstNode): void => {
 		if (
-			(ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+			(guards.isImportDeclaration(node) || guards.isExportDeclaration(node)) &&
 			node.moduleSpecifier !== undefined &&
-			ts.isStringLiteral(node.moduleSpecifier)
+			guards.isStringLiteral(node.moduleSpecifier)
 		) {
 			out.push({ specifier: node.moduleSpecifier.text, form: 'import', dynamic: false });
 		} else if (
-			ts.isImportEqualsDeclaration(node) &&
-			ts.isExternalModuleReference(node.moduleReference) &&
-			ts.isStringLiteral(node.moduleReference.expression)
+			guards.isImportEqualsDeclaration(node) &&
+			guards.isExternalModuleReference(node.moduleReference) &&
+			guards.isStringLiteral(node.moduleReference.expression)
 		) {
 			out.push({
 				specifier: node.moduleReference.expression.text,
 				form: 'require',
 				dynamic: false,
 			});
-		} else if (ts.isCallExpression(node)) {
-			collectCall(node, treatAsEsm, out);
+		} else if (guards.isCallExpression(node)) {
+			collectCall(guards, node, treatAsEsm, out);
 		}
-		ts.forEachChild(node, visit);
+		node.forEachChild(visit);
 	};
-	visit(sf);
+	visit(source.root);
 	return out;
 }
 
@@ -274,58 +281,63 @@ function specifiersInJs(fs: FileSystem, file: string, isEsm: boolean): RawSpecif
  * attributes/assertions don't change the specifier, so `import x from 'y' with { … }` is captured
  * by the import paths above.
  */
-function collectCall(node: ts.CallExpression, isEsm: boolean, out: RawSpecifier[]): void {
+function collectCall(
+	guards: AstGuards,
+	node: { readonly expression: AstNode; readonly arguments: readonly AstNode[] },
+	isEsm: boolean,
+	out: RawSpecifier[],
+): void {
 	const arg = node.arguments[0];
 	if (arg === undefined) {
 		return;
 	}
 	const callee = node.expression;
-	if (callee.kind === ts.SyntaxKind.ImportKeyword) {
-		pushCall(arg, 'import', out);
-	} else if (isCreateRequireCall(callee) || isCreateRequireResolve(callee)) {
+	if (guards.isImportKeyword(callee)) {
+		pushCall(guards, arg, 'import', out);
+	} else if (isCreateRequireCall(guards, callee) || isCreateRequireResolve(guards, callee)) {
 		// `createRequire(...)(specifier)` and `createRequire(...).resolve(specifier)`, both contexts.
-		pushCall(arg, 'require', out);
-	} else if (!isEsm && (isRequireIdentifier(callee) || isRequireResolve(callee))) {
-		pushCall(arg, 'require', out);
+		pushCall(guards, arg, 'require', out);
+	} else if (!isEsm && (isRequireIdentifier(guards, callee) || isRequireResolve(guards, callee))) {
+		pushCall(guards, arg, 'require', out);
 	}
 }
 
 /** `require` (bare identifier call). */
-function isRequireIdentifier(callee: ts.Expression): boolean {
-	return ts.isIdentifier(callee) && callee.text === 'require';
+function isRequireIdentifier(guards: AstGuards, callee: AstNode): boolean {
+	return guards.isIdentifier(callee) && callee.text === 'require';
 }
 
 /** `require.resolve` (property access). */
-function isRequireResolve(callee: ts.Expression): boolean {
+function isRequireResolve(guards: AstGuards, callee: AstNode): boolean {
 	return (
-		ts.isPropertyAccessExpression(callee) &&
-		ts.isIdentifier(callee.expression) &&
+		guards.isPropertyAccessExpression(callee) &&
+		guards.isIdentifier(callee.expression) &&
 		callee.expression.text === 'require' &&
 		callee.name.text === 'resolve'
 	);
 }
 
 /** `createRequire(...)` — the callee of a `createRequire(...)(specifier)` call. */
-function isCreateRequireCall(callee: ts.Expression): boolean {
+function isCreateRequireCall(guards: AstGuards, callee: AstNode): boolean {
 	return (
-		ts.isCallExpression(callee) &&
-		ts.isIdentifier(callee.expression) &&
+		guards.isCallExpression(callee) &&
+		guards.isIdentifier(callee.expression) &&
 		callee.expression.text === 'createRequire'
 	);
 }
 
 /** `createRequire(...).resolve` — the callee of a `createRequire(...).resolve(specifier)` call. */
-function isCreateRequireResolve(callee: ts.Expression): boolean {
+function isCreateRequireResolve(guards: AstGuards, callee: AstNode): boolean {
 	return (
-		ts.isPropertyAccessExpression(callee) &&
+		guards.isPropertyAccessExpression(callee) &&
 		callee.name.text === 'resolve' &&
-		isCreateRequireCall(callee.expression)
+		isCreateRequireCall(guards, callee.expression)
 	);
 }
 
 /** Records a call specifier, accepting string and no-substitution template literals. */
-function pushCall(arg: ts.Expression, form: CallForm, out: RawSpecifier[]): void {
-	if (ts.isStringLiteralLike(arg)) {
+function pushCall(guards: AstGuards, arg: AstNode, form: CallForm, out: RawSpecifier[]): void {
+	if (guards.isStringLiteralLike(arg)) {
 		out.push({ specifier: arg.text, form, dynamic: false });
 	} else {
 		out.push({ specifier: arg.getText(), form, dynamic: true });
