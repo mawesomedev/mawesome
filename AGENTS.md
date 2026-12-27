@@ -14,13 +14,13 @@ A pnpm monorepo that publishes packages under the `@mawesome/*` scope. The repos
 | Lint            | **oxlint** (oxc)                                                   |
 | Format          | **oxfmt** (oxc) — the single source of truth for formatting        |
 | Dependencies    | **syncpack** — one version per dependency + `workspace:*` protocol |
-| Type-check      | **tsgo** (`@typescript/native-preview`) — fast native checker      |
+| Type-check      | **tsc** (TypeScript 7) — the native compiler                       |
 | Bundle (pkgs)   | **tsdown** (rolldown + oxc) — dual ESM/CJS + `.d.ts`               |
 | Test            | **vitest**                                                         |
 | Publish hygiene | **@arethetypeswrong/cli (attw)** + **publint**                     |
 | Releases        | **changesets** + GitHub Actions, npm OIDC trusted publishing       |
 
-Repo-level CLIs (oxlint, oxfmt, syncpack, tsgo) and their typed configs live in the private `tools/repo` workspace; the shared TypeScript base lives in `tools/tsconfig` (`@mawesome/tsconfig`).
+Repo-level CLIs (oxlint, oxfmt, syncpack, tsc) and their typed configs live in the private `tools/repo` workspace; the shared TypeScript base lives in `tools/tsconfig` (`@mawesome/tsconfig`).
 
 ## Commands (run from the repo root)
 
@@ -32,7 +32,7 @@ Repo-level CLIs (oxlint, oxfmt, syncpack, tsgo) and their typed configs live in 
 | `pnpm format`          | oxfmt write (`pnpm format:check` to verify only)                                                                         |
 | `pnpm deps:lint`       | syncpack version/protocol checks (`pnpm deps:fix` to fix)                                                                |
 | `pnpm check:root-deps` | Enforce the root dependency allowlist                                                                                    |
-| `pnpm typecheck`       | tsgo per workspace                                                                                                       |
+| `pnpm typecheck`       | tsc per workspace                                                                                                        |
 | `pnpm test`            | vitest per workspace                                                                                                     |
 | `pnpm build`           | Build every workspace (packages via tsdown; apps via their own build)                                                    |
 | `pnpm build:packages`  | Build only the publishable packages — used by the release publish step (apps don't publish)                              |
@@ -46,7 +46,7 @@ Repo-level CLIs (oxlint, oxfmt, syncpack, tsgo) and their typed configs live in 
 - **Never re-enable hoisting** (`hoist` / `publicHoistPattern` / `shamefullyHoist`) to "fix" a missing dependency. Add the real declaration instead.
 - **Never add an `allowBuilds: { <pkg>: true }` entry** (or set `dangerouslyAllowAllBuilds`) without explicit review. Dependency build scripts are blocked by default (`strictDepBuilds`); `allowBuilds` is the pnpm ≥10.26 map that replaces `onlyBuiltDependencies`/`ignoredBuiltDependencies`.
 - **Add dependencies with `pnpm add`, never by hand-editing `package.json`.** Scope it to the owning workspace (`pnpm --filter <pkg> add <dep>`, or run from the package dir) so pnpm resolves the version, writes the range, and updates the lockfile in one consistent step. Pin an explicit range (`pnpm add <dep>@^x.y.z`) when you need a non-latest version. Hand-editing risks a lockfile that drifts from the manifest.
-- **Every dependency uses a single caret range, identical across the repo** — syncpack enforces one version per dependency (`pnpm deps:lint`/`deps:fix`); internal `@mawesome/*` deps use **`workspace:*`**. New versions must already satisfy the 3-day `minimumReleaseAge`. (Exception: `@typescript/native-preview` is a fast-moving preview, so it's pinned to an **exact** build and bumped deliberately.)
+- **Every dependency uses a single caret range, identical across the repo** — syncpack enforces one version per dependency (`pnpm deps:lint`/`deps:fix`); internal `@mawesome/*` deps use **`workspace:*`**. New versions must already satisfy the 3-day `minimumReleaseAge`. (Exception: `apps/site` stays on TypeScript 6, because `astro check` and the in-browser playground need its JS API; everything else uses TypeScript 7.)
 - **Config-file format preference: `.ts` → `.mjs` → JSON/YAML.** Prefer a typed `.ts` config (oxlint, oxfmt, tsdown, vitest, syncpack); drop to `.mjs`, then JSON/YAML, only when the tool supports nothing better (changesets → JSON, `tsconfig.json`, `pnpm-workspace.yaml`). A `.ts` tool-config that imports the tool lives in the workspace that declares it (`tools/repo`).
 - **In-house monorepo scripts: author in `.ts`, run with plain `node script.ts`.** Node `>=24.12` strips types natively — no tsx/ts-node/tsdown for internal scripts. Use erasable syntax only (`erasableSyntaxOnly` enforces this); tsdown is only for _published_ packages. Parse CLI args with `node:util` `parseArgs`; detect direct execution with `import.meta.main`.
 - **Reusability first (when earned).** When functionality is likely to be reused and its API has stabilized, extract it into its own published `@mawesome/*` package — but first search npm for an existing, well-maintained package and prefer reusing it over reinventing. Don't prematurely extract a weak API.

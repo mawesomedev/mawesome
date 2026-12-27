@@ -14,7 +14,7 @@ pnpm verify   # the full local gate
 
 ### Editor setup (optional)
 
-Recommended VS Code settings are **opt-in**. Install the suggested extensions (VS Code will prompt from `.vscode/extensions.json`). The recommended settings are installed automatically: a `.vscode/tasks.json` task runs on **folder open** (once you grant VS Code Workspace Trust) and copies `.vscode/settings.dist.jsonc` to your local (gitignored) `.vscode/settings.json` — oxc as the formatter, format-on-save, and tsgo type-checking. You can also run it manually:
+Recommended VS Code settings are **opt-in**. Install the suggested extensions (VS Code will prompt from `.vscode/extensions.json`). The recommended settings are installed automatically: a `.vscode/tasks.json` task runs on **folder open** (once you grant VS Code Workspace Trust) and copies `.vscode/settings.dist.jsonc` to your local (gitignored) `.vscode/settings.json` — oxc as the formatter, format-on-save, and TypeScript type-checking. You can also run it manually:
 
 ```sh
 pnpm vscode:setup
@@ -27,7 +27,7 @@ It only writes/updates a `settings.json` that still carries the `@mawesome/manag
 - `packages/*` — published `@mawesome/*` packages (each declares all of its own deps).
 - `actions/*` — GitHub Actions, private workspaces published to their own mirror repositories.
 - `tools/tsconfig` — `@mawesome/tsconfig`, the shared strict TypeScript base.
-- `tools/repo` — repo-level dev CLIs (oxlint, oxfmt, syncpack, tsgo) and their configs.
+- `tools/repo` — repo-level dev CLIs (oxlint, oxfmt, syncpack, tsc) and their configs.
 - Root holds **no dependencies** except the `@changesets/*` release tooling (enforced by `pnpm check:root-deps`).
 
 ## Adding a package
@@ -53,7 +53,7 @@ Marketplace publication stays manual: releases made with the App token never rea
 ## Dependencies
 
 - **syncpack** (`pnpm deps:lint`) enforces that every dependency uses **one identical version across the whole repo**, that the ranges are **caret**, and that internal `@mawesome/*` deps use `workspace:*`. Run `pnpm deps:fix` to auto-align mismatches.
-- Caret ranges let security patches flow in; the committed lockfile pins exact resolved versions for reproducibility. (`@typescript/native-preview` is the exception — pinned exact.)
+- Caret ranges let security patches flow in; the committed lockfile pins exact resolved versions for reproducibility.
 - A new dependency that ships an install/build script will fail `pnpm install` (`strictDepBuilds`). If it genuinely needs to build, raise a PR to add it to `onlyBuiltDependencies` in `pnpm-workspace.yaml` with justification.
 
 ## Changesets / releasing

@@ -35,5 +35,5 @@ Creates a new publishable package under `packages/<name>` from the canonical tem
 ## What the template gives you
 
 - Dual ESM/CJS build via tsdown with per-condition `.d.ts`/`.d.cts` exports.
-- Strict TypeScript (extends `@mawesome/tsconfig`), type-checked with tsgo.
+- Strict TypeScript (extends `@mawesome/tsconfig`), type-checked with tsc.
 - A vitest test, and a `check:exports` gate (attw + publint) that validates the published surface across module resolution modes.

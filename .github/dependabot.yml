@@ -30,6 +30,7 @@ updates:
       all-dependencies:
         patterns: ['*']
     ignore:
-      # Pinned to an exact, fast-moving preview build and bumped deliberately (see AGENTS.md).
-      - dependency-name: '@typescript/native-preview'
+      # The site stays on TypeScript 6 while everything else is on 7 (see AGENTS.md), so majors are bumped by hand.
+      - dependency-name: 'typescript'
+        update-types: ['version-update:semver-major']
     open-pull-requests-limit: 10

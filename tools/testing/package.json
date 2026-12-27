@@ -27,11 +27,11 @@
 		}
 	},
 	"scripts": {
-		"typecheck": "tsgo"
+		"typecheck": "tsc"
 	},
 	"devDependencies": {
 		"@mawesome/tsconfig": "workspace:*",
 		"@types/node": "^26.4.1",
-		"@typescript/native-preview": "7.0.0-dev.20260527.2"
+		"typescript": "^7.1.2"
 	}
 }

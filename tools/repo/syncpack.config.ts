@@ -26,18 +26,18 @@ export default {
 			policy: 'sameRange',
 		},
 		{
+			label:
+				'The site stays on TypeScript 6: astro check and the in-browser playground need its JS API.',
+			dependencies: ['typescript'],
+			packages: ['@mawesome/site'],
+		},
+		{
 			label: 'Every other dependency uses one identical version across the whole repo.',
 			dependencies: ['**'],
 			packages: ['**'],
 		},
 	],
 	semverGroups: [
-		{
-			label: 'The TypeScript native preview (tsgo) is pinned to an exact build (fast-moving).',
-			dependencies: ['@typescript/native-preview'],
-			packages: ['**'],
-			range: '',
-		},
 		{
 			label: 'All other dependencies use caret ranges so security patches flow in.',
 			dependencies: ['**'],
