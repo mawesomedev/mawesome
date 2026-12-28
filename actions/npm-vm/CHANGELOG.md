@@ -1,5 +1,12 @@
 # @mawesome/npm-vm-action
 
+## 0.1.1
+
+### Patch Changes
+
+- Updated dependencies [[`3e56859`](https://github.com/mawesomedev/mawesome/commit/3e5685918f68713491059c60400236512f29017e)]:
+  - @mawesome/npm-vm@0.1.1
+
 ## 0.1.0
 
 ### Minor Changes
