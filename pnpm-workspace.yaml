@@ -23,6 +23,8 @@ verifyDepsBeforeRun: error # node_modules must match the lockfile before any `pn
 # Drop an entry once every dependent's own range has moved past the vulnerable window.
 overrides:
   esbuild@<0.28.1: '^0.28.1' # GHSA-gv7w-rqvm-qjhr (via vite, whose own range stops at ^0.27.0)
+  css-what@<8.1.0: '^8.1.0' # GHSA-4x64-245j-54h4 (via astro > svgo, whose own range stops at ^7.0.0)
+  domutils@<4.1.0: '^4.1.0' # GHSA-67qx-9g9r-35qr (via astro > svgo > css-select, whose own range stops at ^3.2.2)
 
 # --- no hoisting: a workspace may import only what it declares (pairs with no-root-deps) ---
 nodeLinker: isolated
@@ -34,6 +36,9 @@ engineStrict: true
 autoInstallPeers: false
 dedupePeerDependents: true
 strictPeerDependencies: true
+peerDependencyRules:
+  ignoreMissing:
+    - rollup # rollup-plugin-license runs under rolldown (tsdown) here
 
 # --- one lockfile covers every CI OS/CPU for the native tools (oxlint/oxfmt/rolldown) ---
 supportedArchitectures:

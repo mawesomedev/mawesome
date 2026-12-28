@@ -76,7 +76,7 @@
 		"npm-packlist": "^10.0.4",
 		"pacote": "^21.5.1",
 		"resolve.exports": "^2.0.3",
-		"tar": "^7.5.22",
+		"tar": "^7.5.24",
 		"tinyglobby": "^0.2.17",
 		"typescript": "^7.1.2"
 	},
@@ -87,7 +87,7 @@
 		"@types/pacote": "^11.1.8",
 		"publint": "^0.3.24",
 		"tsdown": "^0.23.12",
-		"vitest": "^5.0.0"
+		"vitest": "^5.1.2"
 	},
 	"engines": {
 		"node": "^20.19.0 || >=22.9.0"
