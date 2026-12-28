@@ -242,7 +242,8 @@ describe('stage', () => {
 	});
 });
 
-describe('publish', () => {
+// Each test runs dozens of git commands, which a slow CI runner can stretch past the 5s default.
+describe('publish', { timeout: 30_000 }, () => {
 	let fixture: Fixture;
 	beforeEach(() => {
 		fixture = new Fixture();

@@ -24,11 +24,16 @@ updates:
     # Mirror the repo's 3-day `minimumReleaseAge`; don't propose a version pnpm would defer at install.
     cooldown:
       default-days: 3
-    # syncpack enforces one version per dependency repo-wide, so batch everything into a single
-    # grouped PR — a dep shared across workspaces then bumps in lockstep instead of drifting.
+    # syncpack enforces one version per dependency repo-wide, so batch updates into grouped
+    # PRs: a dep shared across workspaces then bumps in lockstep instead of drifting.
+    # Majors get their own PR, so a breaking one can't hold back the routine updates.
     groups:
-      all-dependencies:
+      minor-and-patch:
         patterns: ['*']
+        update-types: [minor, patch]
+      major:
+        patterns: ['*']
+        update-types: [major]
     ignore:
       # The site stays on TypeScript 6 while everything else is on 7 (see AGENTS.md), so majors are bumped by hand.
       - dependency-name: 'typescript'
