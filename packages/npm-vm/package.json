@@ -65,11 +65,11 @@
 		"check:exports": "attw --pack . --profile node16 && publint --strict"
 	},
 	"dependencies": {
-		"@npmcli/config": "^10.14.1",
+		"@npmcli/config": "^11.2.1",
 		"semver": "^7.8.6",
-		"sigstore": "^4.1.1",
+		"sigstore": "^5.0.3",
 		"tar": "^8.2.1",
-		"undici": "^7.30.5"
+		"undici": "^8.14.1"
 	},
 	"devDependencies": {
 		"@arethetypeswrong/cli": "^0.18.6",
