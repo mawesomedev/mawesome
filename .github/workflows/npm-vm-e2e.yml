@@ -53,7 +53,8 @@ jobs:
     needs: changes
     # Runs even when detection failed, so the required checks fail instead of being skipped.
     if: ${{ !cancelled() }}
-    runs-on: ${{ matrix.os }}
+    # Every step is skipped when npm-vm is untouched, so don't queue for a scarce macOS or Windows runner.
+    runs-on: ${{ needs.changes.outputs.run == 'true' && matrix.os || 'ubuntu-latest' }}
     # Gated per step, not per job: a skipped matrix job reports one check under its unexpanded name.
     env:
       RUN_E2E: ${{ needs.changes.outputs.run }}
