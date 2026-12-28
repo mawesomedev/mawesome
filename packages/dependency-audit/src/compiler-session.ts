@@ -115,34 +115,35 @@ function closeWhenIdle(compiler: Compiler): void {
 }
 
 /**
+ * Runs `readFrom` when `path` is visible.
+ * An error must not reach TypeScript, whose connection never recovers from one, so it is kept for `request` to rethrow.
+ */
+function readScoped<T>(path: string, fallback: T, readFrom: (fs: FileSystem) => T): T {
+	if (scope === undefined || (resolve(path) !== scope.root && !isWithin(scope.root, path))) {
+		return fallback;
+	}
+	try {
+		return readFrom(scope.fs);
+	} catch (error) {
+		scope.failure ??= { error };
+		return fallback;
+	}
+}
+
+/**
  * Reads through the active scope and hides everything outside its root.
  * Resolution walks up past the root, where it can find an author's ambient `node_modules`; symlinks out of the root keep working, since they are read through their path inside it.
  */
 function scopedCallbacks(serverFS: typeof import('typescript/fs').serverFS): FileSystemCallbacks {
-	/*
-	 * Runs `read` when `path` is visible.
-	 * An error must not reach TypeScript, whose connection never recovers from one, so it is kept for `request` to rethrow.
-	 */
-	const read = <T>(path: string, fallback: T, readFrom: (fs: FileSystem) => T): T => {
-		if (scope === undefined || (resolve(path) !== scope.root && !isWithin(scope.root, path))) {
-			return fallback;
-		}
-		try {
-			return readFrom(scope.fs);
-		} catch (error) {
-			scope.failure ??= { error };
-			return fallback;
-		}
-	};
 	return {
-		fileExists: (path) => read(path, false, (fs) => fs.isFile(path)),
-		directoryExists: (path) => read(path, false, (fs) => fs.isDirectory(path)),
+		fileExists: (path) => readScoped(path, false, (fs) => fs.isFile(path)),
+		directoryExists: (path) => readScoped(path, false, (fs) => fs.isDirectory(path)),
 		readFile: (path) =>
-			read<string | undefined>(path, undefined, (fs) =>
+			readScoped<string | undefined>(path, undefined, (fs) =>
 				fs.isFile(path) ? fs.readFile(path) : undefined,
 			),
 		getAccessibleEntries: (path) =>
-			read(path, { files: [], directories: [], symlinks: undefined }, (fs) => {
+			readScoped(path, { files: [], directories: [], symlinks: undefined }, (fs) => {
 				const files: string[] = [];
 				const directories: string[] = [];
 				for (const name of fs.listDir(path)) {
@@ -155,7 +156,7 @@ function scopedCallbacks(serverFS: typeof import('typescript/fs').serverFS): Fil
 				}
 				return { files, directories, symlinks: undefined };
 			}),
-		realpath: (path) => read<string>(path, path, (fs) => fs.realpath(path)),
+		realpath: (path) => readScoped<string>(path, path, (fs) => fs.realpath(path)),
 		stat: serverFS.fakeStat,
 		writeFile: serverFS.error,
 		removeFile: serverFS.error,
