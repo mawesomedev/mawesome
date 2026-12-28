@@ -1,10 +1,19 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import {
+	existsSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { create } from 'tar';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ExtractLimitError, extractTarball } from '../src/extract.ts';
+import { AmbiguousTarballError, ExtractLimitError, extractTarball } from '../src/extract.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const leftpadDir = join(here, 'fixtures', 'deps', 'leftpad');
@@ -48,6 +57,41 @@ describe('extractTarball', () => {
 		const buf = await packTarball();
 		const dest = join(tempDir(), 'node_modules', 'leftpad');
 		await extractTarball(buf, dest);
+		expect(existsSync(join(dest, 'package.json'))).toBe(true);
+	});
+
+	it.skipIf(process.platform === 'win32')('skips link entries', async () => {
+		const src = tempDir();
+		writeFileSync(join(src, 'real.js'), 'real');
+		symlinkSync('real.js', join(src, 'link.js'));
+		const chunks: Uint8Array[] = [];
+		const files = ['link.js', 'real.js'];
+		for await (const chunk of create({ gzip: true, cwd: src, prefix: 'package' }, files)) {
+			chunks.push(chunk);
+		}
+		const dest = tempDir();
+		await extractTarball(Buffer.concat(chunks), dest);
+		expect(readdirSync(dest)).toEqual(['real.js']);
+	});
+
+	it('rejects a tarball without its gzip trailer', async () => {
+		const buf = await packTarball();
+		await expect(extractTarball(buf.subarray(0, buf.length - 8), tempDir())).rejects.toThrow();
+	});
+
+	it('rejects entries that follow a null block, which npm would install', async () => {
+		const tar = gunzipSync(await packTarball());
+		const end = tar.findLastIndex((byte) => byte !== 0) + 1;
+		const entries = tar.subarray(0, Math.ceil(end / 512) * 512);
+		const buf = gzipSync(Buffer.concat([entries, Buffer.alloc(512), tar]));
+		const dest = tempDir();
+		await expect(extractTarball(buf, dest)).rejects.toBeInstanceOf(AmbiguousTarballError);
+		expect(readdirSync(dest)).toEqual([]);
+	});
+
+	it('extracts an uncompressed tarball', async () => {
+		const dest = tempDir();
+		await extractTarball(gunzipSync(await packTarball()), dest);
 		expect(existsSync(join(dest, 'package.json'))).toBe(true);
 	});
 

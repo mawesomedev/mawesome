@@ -1,16 +1,11 @@
 import { createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto';
-import {
-	createReadStream,
-	createWriteStream,
-	mkdirSync,
-	readFileSync,
-	writeFileSync,
-} from 'node:fs';
+import { createReadStream, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { type FileHandle, open } from 'node:fs/promises';
 import { dirname, join, posix } from 'node:path';
-import { Transform } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
+import { pipeline, Transform } from 'node:stream';
+import { pipeline as pipelineAsync } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
-import { Parser, type ReadEntry } from 'tar';
+import { type EntryData, Parser } from 'tar';
 import { EXIT, NpmVmError } from '../errors.ts';
 import { integrityMessage, keyMessage, unsignedMessage } from '../messages.ts';
 import type { RegistrySignature } from '../select.ts';
@@ -30,7 +25,7 @@ export async function fileDigests(file: string): Promise<Digests> {
 	const sha512 = createHash('sha512');
 	const sha256 = createHash('sha256');
 	const sha224 = createHash('sha224');
-	await pipeline(
+	await pipelineAsync(
 		createReadStream(file),
 		new Transform({
 			transform(chunk: Buffer, _encoding, callback) {
@@ -203,73 +198,73 @@ export async function safeExtract(
 	let entries = 0;
 	let bytes = 0;
 	let decompressed = 0;
-	const writes: Promise<void>[] = [];
+	let dataEnd = 0;
+	let file: FileHandle | undefined;
 	const parser = new Parser({ strict: true });
-	let aborted: Error | null = null;
-	const abort = (error: Error): void => {
-		aborted ??= error;
-		parser.abort(error);
-	};
-	parser.on('entry', (entry: ReadEntry) => {
-		try {
-			entries += 1;
-			bytes += entry.size;
-			if (entries > limits.maxEntries) {
-				throw unsafe(`more than ${limits.maxEntries} entries`);
+	const drain = async (): Promise<void> => {
+		for (let event = parser.next(); event !== undefined; event = parser.next()) {
+			if (event.type === 'entry' && !event.entry.ignore) {
+				entries += 1;
+				bytes += event.entry.size;
+				if (entries > limits.maxEntries) {
+					throw unsafe(`more than ${limits.maxEntries} entries`);
+				}
+				if (bytes > limits.maxBytes) {
+					throw unsafe(`more than ${limits.maxBytes} bytes`);
+				}
+				file = await openEntry(event.entry, dest);
+			} else if (event.type === 'body') {
+				await file?.writeFile(event.data);
+			} else if (event.type === 'entryEnd') {
+				await file?.close();
+				file = undefined;
 			}
-			if (bytes > limits.maxBytes) {
-				throw unsafe(`more than ${limits.maxBytes} bytes`);
-			}
-			const relative = entryRelativePath(entry.path);
-			const target = relative === '' ? dest : join(dest, relative);
-			if (entry.type === 'Directory') {
-				mkdirSync(target, { recursive: true, mode: 0o755 });
-				entry.resume();
-				return;
-			}
-			if (entry.type !== 'File' || relative === '') {
-				throw unsafe(`${entry.type} entry: ${entry.path}`);
-			}
-			mkdirSync(dirname(target), { recursive: true, mode: 0o755 });
-			const mode = ((entry.mode ?? 0o644) & 0o100) === 0 ? 0o644 : 0o755;
-			writes.push(pipeline(entry, createWriteStream(target, { mode })));
-		} catch (error) {
-			abort(error as Error);
 		}
-	});
-	const counter = new Transform({
-		transform(chunk: Buffer, _encoding, callback) {
+	};
+	// A read or gunzip error reaches the loop below through the returned stream.
+	const unzipped = pipeline(createReadStream(tarball), createGunzip(), () => undefined);
+	try {
+		for await (const chunk of unzipped as AsyncIterable<Buffer>) {
+			const last = chunk.findLastIndex((byte) => byte !== 0);
+			if (last !== -1) {
+				dataEnd = decompressed + last + 1;
+			}
 			decompressed += chunk.length;
 			if (decompressed > limits.maxBytes) {
-				callback(unsafe(`more than ${limits.maxBytes} bytes after decompression`));
-				return;
+				throw unsafe(`more than ${limits.maxBytes} bytes after decompression`);
 			}
-			callback(null, chunk);
-		},
-	});
-	const done = new Promise<void>((resolve, reject) => {
-		parser.on('end', () => resolve());
-		parser.on('error', (error: Error) => reject(error));
-	});
-	// The pipeline surfaces the same error first; the second rejection must not go unhandled.
-	done.catch(() => undefined);
-	try {
-		await pipeline(createReadStream(tarball), createGunzip(), counter, parser);
-		await done;
-		await Promise.all(writes);
+			parser.push(chunk);
+			await drain();
+		}
+		parser.end();
+		await drain();
+		// The parser stops at the first null block; other tar readers go on and would see more entries.
+		if (dataEnd > parser.position) {
+			throw unsafe('data after the end of the archive');
+		}
 	} catch (error) {
-		// Let in-flight file writes settle, so the caller can remove the destination at once.
-		await Promise.allSettled(writes);
-		throw (
-			aborted ??
-			(error instanceof NpmVmError
-				? error
-				: unsafe(`cannot read the tarball: ${(error as Error).message}`))
-		);
+		throw error instanceof NpmVmError
+			? error
+			: unsafe(`cannot read the tarball: ${(error as Error).message}`);
+	} finally {
+		unzipped.destroy();
+		await file?.close();
 	}
-	if (aborted !== null) {
-		throw aborted;
+}
+
+/** Creates the directory or opens the file an entry describes; throws M-INTEGRITY for any other type. */
+async function openEntry(entry: EntryData, dest: string): Promise<FileHandle | undefined> {
+	const relative = entryRelativePath(entry.path);
+	const target = relative === '' ? dest : join(dest, relative);
+	if (entry.type === 'Directory') {
+		mkdirSync(target, { recursive: true, mode: 0o755 });
+		return undefined;
 	}
+	if (entry.type !== 'File' || relative === '') {
+		throw unsafe(`${entry.type} entry: ${entry.path}`);
+	}
+	mkdirSync(dirname(target), { recursive: true, mode: 0o755 });
+	return open(target, 'w', ((entry.mode ?? 0o644) & 0o100) === 0 ? 0o644 : 0o755);
 }
 
 /** The marker an entry carries once verified (spec SEC-4). */

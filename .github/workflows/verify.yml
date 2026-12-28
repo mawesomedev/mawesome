@@ -48,7 +48,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        node: [20, 24, 26]
+        node: [22, 24, 26]
         include:
           # Windows shells don't expand globs, so exercise the built CLI + tests there on one representative Node line.
           - os: windows-latest
