@@ -24,8 +24,8 @@
 	"devDependencies": {
 		"@mawesome/testing": "workspace:*",
 		"@mawesome/tsconfig": "workspace:*",
-		"@types/node": "^26.4.1",
-		"rollup-plugin-license": "^3.7.1",
+		"@types/node": "^26.6.12",
+		"rollup-plugin-license": "^3.8.0",
 		"tsdown": "^0.23.12",
 		"typescript": "^7.1.2",
 		"vitest": "^5.1.2"
