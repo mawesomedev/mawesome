@@ -1,5 +1,11 @@
 # @mawesome/npm-vm
 
+## 0.1.1
+
+### Patch Changes
+
+- [#158](https://github.com/mawesomedev/mawesome/pull/158) [`3e56859`](https://github.com/mawesomedev/mawesome/commit/3e5685918f68713491059c60400236512f29017e) Thanks [@manzoorwanijk](https://github.com/manzoorwanijk)! - Harden the download and extraction of npm versions against malicious servers and tarballs.
+
 ## 0.1.0
 
 ### Minor Changes

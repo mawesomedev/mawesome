@@ -1,5 +1,17 @@
 # @mawesome/dependency-audit
 
+## 0.5.0
+
+### Minor Changes
+
+- [#158](https://github.com/mawesomedev/mawesome/pull/158) [`3e56859`](https://github.com/mawesomedev/mawesome/commit/3e5685918f68713491059c60400236512f29017e) Thanks [@manzoorwanijk](https://github.com/manzoorwanijk)! - **Breaking:** Require Node.js 22.9 or newer. Tarballs that hide files after the end of the archive are now rejected instead of audited incompletely.
+
+- [#134](https://github.com/mawesomedev/mawesome/pull/134) [`92897b2`](https://github.com/mawesomedev/mawesome/commit/92897b218210625c45d3926c4a881550ce5e7775) Thanks [@manzoorwanijk](https://github.com/manzoorwanijk)! - Run on TypeScript 7's native compiler. **Breaking:** `auditPackage` from `/browser` no longer bundles TypeScript and requires an `engine` option.
+
+### Patch Changes
+
+- [#134](https://github.com/mawesomedev/mawesome/pull/134) [`92897b2`](https://github.com/mawesomedev/mawesome/commit/92897b218210625c45d3926c4a881550ce5e7775) Thanks [@manzoorwanijk](https://github.com/manzoorwanijk)! - Pick the declaration file that TypeScript picks from `exports`, including `types@<range>` conditions, and match every TypeScript version range form. Declarations behind a package's own `#` import aliases are now scanned too.
+
 ## 0.4.9
 
 ### Patch Changes
