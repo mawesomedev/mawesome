@@ -1,6 +1,7 @@
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import { FakeRegistry } from '@mawesome/testing/registry';
 import { buildTarball, npmPackageEntries } from '@mawesome/testing/registry/tar';
@@ -277,6 +278,59 @@ describe('safeExtract', () => {
 		await expect(
 			safeExtract(tarball, join(root, 'out2'), { maxEntries: 100, maxBytes: 2 }),
 		).rejects.toThrow(/bytes/);
+	});
+
+	it('writes a file that spans many chunks intact', async () => {
+		const root = makeTree({});
+		const tarball = join(root, 'npm.tgz');
+		const content = randomBytes(1024 * 1024).toString('hex');
+		writeFileSync(
+			tarball,
+			buildTarball([
+				{ path: 'package/big', content },
+				{ path: 'package/after', content: 'a' },
+			]),
+		);
+		await safeExtract(tarball, join(root, 'out'));
+		expect(readFileSync(join(root, 'out', 'big'), 'utf8') === content).toBe(true);
+		expect(readFileSync(join(root, 'out', 'after'), 'utf8')).toBe('a');
+	});
+
+	it('rejects a truncated tarball', async () => {
+		const root = makeTree({});
+		const tarball = join(root, 'npm.tgz');
+		const content = randomBytes(256 * 1024).toString('hex');
+		const full = buildTarball([{ path: 'package/big', content }]);
+		writeFileSync(tarball, full.subarray(0, Math.floor(full.length / 2)));
+		await expect(safeExtract(tarball, join(root, 'out'))).rejects.toMatchObject({
+			id: 'M-INTEGRITY',
+		});
+	});
+
+	it('rejects a tarball without its gzip trailer', async () => {
+		const root = makeTree({});
+		const tarball = join(root, 'npm.tgz');
+		const full = buildTarball([{ path: 'package/a', content: 'a' }]);
+		writeFileSync(tarball, full.subarray(0, full.length - 8));
+		await expect(safeExtract(tarball, join(root, 'out'))).rejects.toMatchObject({
+			id: 'M-INTEGRITY',
+		});
+	});
+
+	it('rejects entries behind a null block and counts the padding after the archive', async () => {
+		const root = makeTree({});
+		const tarball = join(root, 'npm.tgz');
+		const first = gunzipSync(buildTarball([{ path: 'package/a', content: 'a' }]));
+		const second = gunzipSync(buildTarball([{ path: 'package/a', content: 'evil' }]));
+		const oneNullBlock = Buffer.concat([first.subarray(0, 1024), Buffer.alloc(512), second]);
+		writeFileSync(tarball, gzipSync(oneNullBlock));
+		await expect(safeExtract(tarball, join(root, 'out1'))).rejects.toThrow(/after the end/);
+
+		writeFileSync(tarball, gzipSync(Buffer.concat([first, Buffer.alloc(64 * 1024)])));
+		await safeExtract(tarball, join(root, 'out2'));
+		await expect(
+			safeExtract(tarball, join(root, 'out3'), { maxEntries: 10, maxBytes: 32 * 1024 }),
+		).rejects.toThrow(/after decompression/);
 	});
 
 	it('rejects a file that is not a tarball', async () => {
